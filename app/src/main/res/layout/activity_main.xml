@@ -1,0 +1,465 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/rootContainer"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fitsSystemWindows="true"
+    android:background="@color/cad_surface_dark">
+
+    <!-- Top CAD Header Bar -->
+    <LinearLayout
+        android:id="@+id/topBar"
+        android:layout_width="0dp"
+        android:layout_height="58dp"
+        android:background="@color/cad_surface_dark"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingEnd="8dp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <LinearLayout
+            android:id="@+id/titleContainer"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/tvFileName"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="middle"
+                android:singleLine="true"
+                android:text="Dosya Seçilmedi"
+                android:textColor="@color/cad_text_primary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvFileMeta"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:singleLine="true"
+                android:text="Dosya yöneticisinden .dwg / .dxf seçmek için 'DWG Aç'a dokunun"
+                android:textColor="@color/cad_accent_cyan"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnOpenFile"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:layout_marginEnd="4dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minWidth="0dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="DWG Aç"
+            android:textAllCaps="false"
+            android:textColor="@color/cad_text_primary"
+            android:textSize="11.5sp"
+            app:strokeColor="@color/cad_border" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnLayers"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:layout_marginEnd="4dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minWidth="0dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="Katman"
+            android:textAllCaps="false"
+            android:textColor="@color/cad_text_primary"
+            android:textSize="11.5sp"
+            app:strokeColor="@color/cad_border" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnUnits"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:layout_marginEnd="4dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minWidth="0dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="cm"
+            android:textAllCaps="false"
+            android:textColor="@color/cad_accent_amber"
+            android:textSize="11.5sp"
+            app:strokeColor="@color/cad_border" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnShare"
+            style="@style/Widget.MaterialComponents.Button"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minWidth="0dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:text="Paylaş"
+            android:textAllCaps="false"
+            android:textColor="#000000"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            app:backgroundTint="@color/cad_accent_green" />
+    </LinearLayout>
+
+    <!-- Interactive 2D CAD Canvas -->
+    <com.vavan.cad.ui.CadCanvasView
+        android:id="@+id/cadCanvas"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        app:layout_constraintBottom_toTopOf="@+id/bottomToolDock"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@+id/topBar" />
+
+    <!-- Floating Live Measurement & Status HUD Card -->
+    <com.google.android.material.card.MaterialCardView
+        android:id="@+id/hudCard"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="10dp"
+        android:layout_marginTop="10dp"
+        android:layout_marginEnd="70dp"
+        app:cardBackgroundColor="#D9141C28"
+        app:cardCornerRadius="10dp"
+        app:cardElevation="4dp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@+id/topBar"
+        app:strokeColor="@color/cad_border"
+        app:strokeWidth="1dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="10dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvReadoutTitle"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Gezinme &amp; Nesne Seçim Modu"
+                    android:textColor="@color/cad_accent_green"
+                    android:textSize="13.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvSnapBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="#2600E5FF"
+                    android:paddingStart="6dp"
+                    android:paddingTop="2dp"
+                    android:paddingEnd="6dp"
+                    android:paddingBottom="2dp"
+                    android:text="OSNAP: AÇIK"
+                    android:textColor="@color/cad_accent_cyan"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvReadoutSubtitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:text="Yakınlaştırmak için iki parmak kullanın. Nesne bilgisi için çizgiye dokunun."
+                android:textColor="@color/cad_text_secondary"
+                android:textSize="11.5sp" />
+
+            <!-- Measurement Action Controls (Visible when measuring or when measurements exist) -->
+            <LinearLayout
+                android:id="@+id/measureActionRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:visibility="gone">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnCommitDraft"
+                    style="@style/Widget.MaterialComponents.Button"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="Ölçümü Kaydet"
+                    android:textAllCaps="false"
+                    android:textColor="#000000"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    app:backgroundTint="@color/cad_accent_cyan" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnUndo"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="Geri Al"
+                    android:textAllCaps="false"
+                    android:textColor="@color/cad_text_primary"
+                    android:textSize="11sp"
+                    app:strokeColor="@color/cad_border" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnClear"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="Temizle"
+                    android:textAllCaps="false"
+                    android:textColor="#FF5252"
+                    android:textSize="11sp"
+                    app:strokeColor="@color/cad_border" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnHistory"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="Liste (0)"
+                    android:textAllCaps="false"
+                    android:textColor="@color/cad_accent_amber"
+                    android:textSize="11sp"
+                    app:strokeColor="@color/cad_border" />
+            </LinearLayout>
+        </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
+
+    <!-- Right-side Floating CAD Quick Controls -->
+    <LinearLayout
+        android:id="@+id/rightQuickBar"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:layout_marginEnd="8dp"
+        android:orientation="vertical"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toBottomOf="@+id/topBar">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnZoomFit"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="54dp"
+            android:layout_height="40dp"
+            android:layout_marginBottom="6dp"
+            android:backgroundTint="#D9141C28"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:padding="2dp"
+            android:text="Sığdır"
+            android:textAllCaps="false"
+            android:textColor="@color/cad_accent_cyan"
+            android:textSize="10.5sp"
+            app:cornerRadius="8dp"
+            app:strokeColor="@color/cad_border" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnToggleOsnap"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="54dp"
+            android:layout_height="40dp"
+            android:layout_marginBottom="6dp"
+            android:backgroundTint="#D9141C28"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:padding="2dp"
+            android:text="OSNAP"
+            android:textAllCaps="false"
+            android:textColor="@color/cad_accent_green"
+            android:textSize="10sp"
+            app:cornerRadius="8dp"
+            app:strokeColor="@color/cad_accent_green" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnToggleGrid"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="54dp"
+            android:layout_height="40dp"
+            android:layout_marginBottom="6dp"
+            android:backgroundTint="#D9141C28"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:padding="2dp"
+            android:text="Izgara"
+            android:textAllCaps="false"
+            android:textColor="@color/cad_text_primary"
+            android:textSize="10.5sp"
+            app:cornerRadius="8dp"
+            app:strokeColor="@color/cad_border" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnToggleTheme"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="54dp"
+            android:layout_height="40dp"
+            android:backgroundTint="#D9141C28"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:padding="2dp"
+            android:text="Tema"
+            android:textAllCaps="false"
+            android:textColor="@color/cad_text_primary"
+            android:textSize="10.5sp"
+            app:cornerRadius="8dp"
+            app:strokeColor="@color/cad_border" />
+    </LinearLayout>
+
+    <!-- Bottom Coordinate Status Strip -->
+    <TextView
+        android:id="@+id/tvCoordinates"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="10dp"
+        android:layout_marginBottom="8dp"
+        android:background="#CC101820"
+        android:paddingStart="8dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="4dp"
+        android:text="X: 0.00  Y: 0.00"
+        android:textColor="@color/cad_text_secondary"
+        android:textSize="11sp"
+        android:typeface="monospace"
+        app:layout_constraintBottom_toTopOf="@+id/bottomToolDock"
+        app:layout_constraintStart_toStartOf="parent" />
+
+    <!-- Bottom Vavan CAD Measurement & Navigation Mode Dock -->
+    <LinearLayout
+        android:id="@+id/bottomToolDock"
+        android:layout_width="0dp"
+        android:layout_height="64dp"
+        android:background="@color/cad_surface_dark"
+        android:gravity="center"
+        android:orientation="horizontal"
+        android:paddingStart="8dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="6dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnModePan"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:padding="2dp"
+            android:text="Gezin / Seç"
+            android:textAllCaps="false"
+            android:textColor="@color/cad_accent_cyan"
+            android:textSize="11.5sp"
+            android:textStyle="bold"
+            app:cornerRadius="10dp"
+            app:strokeColor="@color/cad_accent_cyan"
+            app:strokeWidth="1.5dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnModeLength"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:padding="2dp"
+            android:text="Uzunluk Ölç"
+            android:textAllCaps="false"
+            android:textColor="@color/cad_text_primary"
+            android:textSize="11.5sp"
+            android:textStyle="bold"
+            app:cornerRadius="10dp"
+            app:strokeColor="@color/cad_border"
+            app:strokeWidth="1dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnModeAngle"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:padding="2dp"
+            android:text="Açı Ölç"
+            android:textAllCaps="false"
+            android:textColor="@color/cad_text_primary"
+            android:textSize="11.5sp"
+            android:textStyle="bold"
+            app:cornerRadius="10dp"
+            app:strokeColor="@color/cad_border"
+            app:strokeWidth="1dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnModeArea"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:padding="2dp"
+            android:text="Alan &amp; Çevre"
+            android:textAllCaps="false"
+            android:textColor="@color/cad_text_primary"
+            android:textSize="11.5sp"
+            android:textStyle="bold"
+            app:cornerRadius="10dp"
+            app:strokeColor="@color/cad_border"
+            app:strokeWidth="1dp" />
+    </LinearLayout>
+
+</androidx.constraintlayout.widget.ConstraintLayout>

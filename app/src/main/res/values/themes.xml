@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Vavan" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/cad_accent_cyan</item>
+        <item name="colorPrimaryVariant">@color/cad_surface_dark</item>
+        <item name="colorOnPrimary">#000000</item>
+        <item name="colorSecondary">@color/cad_accent_green</item>
+        <item name="android:statusBarColor">@color/cad_bg_dark</item>
+        <item name="android:navigationBarColor">@color/cad_surface_dark</item>
+        <item name="android:windowBackground">@color/cad_bg_dark</item>
+    </style>
+</resources>

@@ -1,0 +1,2128 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>LibreDWG WASM Worker</title>
+<script src="https://dwgengine.local/libredwg-web.js"></script>
+<script src="https://dwgengine.local/libredwg-web.umd.js"></script>
+</head>
+<body>
+<script>
+(function() {
+    let libredwgInstance = null;
+    let wasmModInstance = null;
+    let engineInitPromise = null;
+
+    async function ensureEngine() {
+        if (libredwgInstance && wasmModInstance) {
+            return libredwgInstance;
+        }
+        if (engineInitPromise) {
+            return engineInitPromise;
+        }
+        engineInitPromise = (async function() {
+            const pkg = window["libredwg-web"];
+            if (!pkg || !pkg.LibreDwg) {
+                throw new Error("LibreDWG UMD paketi yüklenemedi.");
+            }
+            const wasmResp = await fetch("https://dwgengine.local/libredwg-web.wasm");
+            if (!wasmResp.ok && wasmResp.status !== 0) {
+                throw new Error("WASM motoru okunamadı: HTTP " + wasmResp.status);
+            }
+            const wasmBuf = await wasmResp.arrayBuffer();
+            const wasmMod = await window.createModule({
+                wasmBinary: wasmBuf,
+                locateFile: function(f) { return "https://dwgengine.local/" + f; }
+            });
+            wasmModInstance = wasmMod;
+            libredwgInstance = pkg.LibreDwg.createByWasmInstance(wasmMod);
+            return libredwgInstance;
+        })();
+        try {
+            return await engineInitPromise;
+        } catch (err) {
+            engineInitPromise = null;
+            throw err;
+        }
+    }
+
+    // Pre-warm WASM engine immediately when worker page loads
+    ensureEngine().catch(function() {});
+
+    function cleanCadText(raw) {
+        if (!raw) return "";
+        let s = String(raw);
+        s = s.replace(/\\U\+([0-9A-Fa-f]{4})/gi, function(_, hex) {
+                 return String.fromCharCode(parseInt(hex, 16));
+             })
+             .replace(/%%[cC]/g, "Ø")
+             .replace(/%%[dD]/g, "°")
+             .replace(/%%[pP]/g, "±")
+             .replace(/%%[uU]/g, "")
+             .replace(/%%[oO]/g, "")
+             .replace(/\\P/gi, "\n")
+             .replace(/\\~/g, " ")
+             .replace(/\\[A-Za-z][^;]*;/g, "")
+             .replace(/\\[LloOkK]/g, "")
+             .replace(/[{}]/g, "")
+             .replace(/Ð/g, "Ğ")
+             .replace(/ð/g, "ğ")
+             .replace(/Ý/g, "İ")
+             .replace(/ý/g, "ı")
+             .replace(/Þ/g, "Ş")
+             .replace(/þ/g, "ş")
+             .trim();
+        return s;
+    }
+
+    function smoothSplinePoints(srcPts, closed) {
+        if (!srcPts || srcPts.length < 3) return srcPts;
+        let pts = srcPts.slice();
+        for (let iter = 0; iter < 2; iter++) {
+            const next = [];
+            const n = pts.length;
+            if (!closed) {
+                next.push(pts[0]);
+            }
+            const limit = closed ? n : n - 1;
+            for (let i = 0; i < limit; i++) {
+                const p0 = pts[i];
+                const p1 = pts[(i + 1) % n];
+                next.push({
+                    x: 0.75 * p0.x + 0.25 * p1.x,
+                    y: 0.75 * p0.y + 0.25 * p1.y
+                });
+                next.push({
+                    x: 0.25 * p0.x + 0.75 * p1.x,
+                    y: 0.25 * p0.y + 0.75 * p1.y
+                });
+            }
+            if (!closed) {
+                next.push(pts[n - 1]);
+            }
+            pts = next;
+        }
+        return pts;
+    }
+
+    function radToDeg(rad) {
+        return (Number(rad) || 0) * 180.0 / Math.PI;
+    }
+
+    function r2(v) {
+        return Math.round((Number(v) || 0) * 10000) / 10000;
+    }
+
+    function appendBulgeSegment(pts, x1, y1, x2, y2, bulge) {
+        if (!bulge || Math.abs(bulge) < 0.01) {
+            pts.push(r2(x2), r2(y2));
+            return;
+        }
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const chord = Math.hypot(dx, dy);
+        if (chord < 1e-6) {
+            pts.push(r2(x2), r2(y2));
+            return;
+        }
+        const theta = 4.0 * Math.atan(bulge);
+        const radius = Math.abs(chord / (2.0 * Math.sin(theta / 2.0)));
+        const midX = (x1 + x2) * 0.5;
+        const midY = (y1 + y2) * 0.5;
+        const distToCenter = radius * Math.cos(theta / 2.0);
+        const sign = bulge > 0 ? 1.0 : -1.0;
+        const nx = -dy / chord;
+        const ny = dx / chord;
+        const cx = midX + sign * distToCenter * nx;
+        const cy = midY + sign * distToCenter * ny;
+
+        const startA = Math.atan2(y1 - cy, x1 - cx);
+        const steps = Math.max(3, Math.min(10, Math.ceil(Math.abs(theta) / (Math.PI / 8))));
+        for (let s = 1; s <= steps; s++) {
+            const a = startA + (theta * s) / steps;
+            pts.push(r2(cx + radius * Math.cos(a)), r2(cy + radius * Math.sin(a)));
+        }
+    }
+
+    function transformHatchPt(mat, x, y, ocsFlip) {
+        const lx = (Number(x) || 0) * ocsFlip;
+        const ly = Number(y) || 0;
+        return [
+            mat[0] * lx + mat[2] * ly + mat[4],
+            mat[1] * lx + mat[3] * ly + mat[5]
+        ];
+    }
+
+    function buildHatchWorldLoops(paths, ocsFlip, mat) {
+        const loops = [];
+        if (!Array.isArray(paths)) return loops;
+
+        for (let p = 0; p < paths.length; p++) {
+            const path = paths[p];
+            if (!path) continue;
+
+            const polyVerts = path.polyline_paths || path.vertices;
+            const edgeList = path.segs || path.edges;
+
+            if (Array.isArray(polyVerts) && polyVerts.length >= 2) {
+                const pts = [];
+                const n = polyVerts.length;
+                const p0Raw = polyVerts[0].point || polyVerts[0];
+                const [x0, y0] = transformHatchPt(mat, p0Raw.x, p0Raw.y, ocsFlip);
+                pts.push(r2(x0), r2(y0));
+
+                for (let k = 0; k < n - 1; k++) {
+                    const va = polyVerts[k].point || polyVerts[k];
+                    const vb = polyVerts[k + 1].point || polyVerts[k + 1];
+                    const [paX, paY] = transformHatchPt(mat, va.x, va.y, ocsFlip);
+                    const [pbX, pbY] = transformHatchPt(mat, vb.x, vb.y, ocsFlip);
+                    const b = (Number(polyVerts[k].bulge) || 0) * ocsFlip;
+                    appendBulgeSegment(pts, paX, paY, pbX, pbY, b);
+                }
+                if (n >= 2) {
+                    const vLast = polyVerts[n - 1].point || polyVerts[n - 1];
+                    const lastB = (Number(polyVerts[n - 1].bulge) || 0) * ocsFlip;
+                    if (Math.abs(lastB) >= 0.01) {
+                        const [paX, paY] = transformHatchPt(mat, vLast.x, vLast.y, ocsFlip);
+                        appendBulgeSegment(pts, paX, paY, x0, y0, lastB);
+                    }
+                }
+                if (pts.length >= 6) {
+                    loops.push(pts);
+                }
+            } else if (Array.isArray(edgeList) && edgeList.length > 0) {
+                const pts = [];
+                function pushPt(wx, wy) {
+                    const rx = r2(wx), ry = r2(wy);
+                    const len = pts.length;
+                    if (len >= 2 && Math.hypot(pts[len - 2] - rx, pts[len - 1] - ry) < 1e-3) {
+                        return;
+                    }
+                    pts.push(rx, ry);
+                }
+
+                for (let s = 0; s < edgeList.length; s++) {
+                    const seg = edgeList[s];
+                    if (!seg) continue;
+                    const ct = seg.curve_type || seg.type || 0;
+                    const pStart = seg.first_endpoint || seg.start;
+                    const pEnd = seg.second_endpoint || seg.end;
+
+                    if (ct === 1 && pStart && pEnd) {
+                        const [x1, y1] = transformHatchPt(mat, pStart.x, pStart.y, ocsFlip);
+                        const [x2, y2] = transformHatchPt(mat, pEnd.x, pEnd.y, ocsFlip);
+                        pushPt(x1, y1);
+                        pushPt(x2, y2);
+                    } else if (ct === 2 && seg.center && seg.radius > 0) {
+                        const cx = Number(seg.center.x) || 0;
+                        const cy = Number(seg.center.y) || 0;
+                        const r = Number(seg.radius) || 0;
+                        const sAng = Number(seg.start_angle != null ? seg.start_angle : seg.startAngle) || 0;
+                        const eAng = Number(seg.end_angle != null ? seg.end_angle : seg.endAngle) || 0;
+                        const isCcw = (seg.is_ccw != null ? seg.is_ccw : seg.isCCW);
+                        const ccw = (isCcw === undefined || isCcw === null || Boolean(isCcw));
+                        let sweep = eAng - sAng;
+                        if (ccw) {
+                            if (sweep <= 1e-5) sweep += Math.PI * 2;
+                        } else {
+                            if (sweep >= -1e-5) sweep -= Math.PI * 2;
+                        }
+                        const steps = Math.max(8, Math.min(24, Math.ceil(Math.abs(sweep) / (Math.PI / 10))));
+                        for (let k = 0; k <= steps; k++) {
+                            const a = sAng + (sweep * k) / steps;
+                            const [wx, wy] = transformHatchPt(mat, cx + r * Math.cos(a), cy + r * Math.sin(a), ocsFlip);
+                            pushPt(wx, wy);
+                        }
+                    } else if (ct === 3 && seg.center && (seg.endpoint || seg.end)) {
+                        const maj = seg.endpoint || seg.end;
+                        const cx = Number(seg.center.x) || 0;
+                        const cy = Number(seg.center.y) || 0;
+                        const mx = Number(maj.x) || 0;
+                        const my = Number(maj.y) || 0;
+                        const ratio = Number(seg.minor_major_ratio != null ? seg.minor_major_ratio : seg.lengthOfMinorAxis) || 0.5;
+                        const majorR = Math.hypot(mx, my);
+                        const minorR = majorR * ratio;
+                        const rot = Math.atan2(my, mx);
+                        const sAng = Number(seg.start_angle != null ? seg.start_angle : seg.startAngle) || 0;
+                        let eAng = Number(seg.end_angle != null ? seg.end_angle : seg.endAngle);
+                        if (!Number.isFinite(eAng)) eAng = Math.PI * 2;
+                        let sweep = eAng - sAng;
+                        if (sweep <= 1e-5) sweep += Math.PI * 2;
+                        const steps = 18;
+                        for (let k = 0; k <= steps; k++) {
+                            const u = sAng + (sweep * k) / steps;
+                            const ex = majorR * Math.cos(u);
+                            const ey = minorR * Math.sin(u);
+                            const lx = cx + ex * Math.cos(rot) - ey * Math.sin(rot);
+                            const ly = cy + ex * Math.sin(rot) + ey * Math.cos(rot);
+                            const [wx, wy] = transformHatchPt(mat, lx, ly, ocsFlip);
+                            pushPt(wx, wy);
+                        }
+                    } else if (ct === 4) {
+                        const spPts = seg.fitpts || seg.fitDatum || seg.control_points || seg.controlPoints;
+                        if (Array.isArray(spPts)) {
+                            for (let k = 0; k < spPts.length; k++) {
+                                const pt = spPts[k].point || spPts[k];
+                                if (pt && pt.x != null && pt.y != null) {
+                                    const [wx, wy] = transformHatchPt(mat, pt.x, pt.y, ocsFlip);
+                                    pushPt(wx, wy);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (pts.length >= 6) {
+                    loops.push(pts);
+                }
+            }
+        }
+        return loops;
+    }
+
+    function emitHatchLoopsAndPattern(
+        outEntities,
+        maxEntities,
+        loops,
+        isSolid,
+        patternName,
+        patternAngle,
+        deflines,
+        ocsFlip,
+        mat,
+        layerIdx,
+        cOverride
+    ) {
+        if (!loops || loops.length === 0 || outEntities.length >= maxEntities) return;
+
+        if (isSolid) {
+            for (let i = 0; i < loops.length; i++) {
+                if (outEntities.length >= maxEntities) break;
+                const lp = loops[i];
+                if (lp.length >= 6) {
+                    outEntities.push([1, layerIdx, cOverride, 1, lp, 85]);
+                }
+            }
+            return;
+        }
+
+        // Emit closed boundary loops + collect polygon edges for Even-Odd scanline clipping
+        const edges = [];
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+
+        for (let i = 0; i < loops.length; i++) {
+            const lp = loops[i];
+            const nCoords = lp.length;
+            if (nCoords < 6) continue;
+            if (outEntities.length < maxEntities) {
+                outEntities.push([1, layerIdx, cOverride, 1, lp, 0]);
+            }
+            const nPts = nCoords >>> 1;
+            for (let k = 0; k < nPts; k++) {
+                const x1 = lp[k * 2];
+                const y1 = lp[k * 2 + 1];
+                const nextK = (k + 1) % nPts;
+                const x2 = lp[nextK * 2];
+                const y2 = lp[nextK * 2 + 1];
+                if (x1 < minX) minX = x1;
+                if (x1 > maxX) maxX = x1;
+                if (y1 < minY) minY = y1;
+                if (y1 > maxY) maxY = y1;
+                if (Math.hypot(x2 - x1, y2 - y1) > 1e-4) {
+                    edges.push(x1, y1, x2, y2);
+                }
+            }
+        }
+
+        if (edges.length < 6) return;
+        const diag = Math.hypot(maxX - minX, maxY - minY);
+        if (!(diag > 1e-4)) return;
+
+        const matRot = Math.atan2(mat[1], mat[0]);
+        const mScale = Math.hypot(mat[0], mat[1]) || 1.0;
+        const families = [];
+
+        if (Array.isArray(deflines) && deflines.length > 0) {
+            for (let d = 0; d < deflines.length && families.length < 2; d++) {
+                const dl = deflines[d];
+                if (!dl) continue;
+                const ang = (Number(dl.angle) || 0) * ocsFlip + matRot;
+                const off = dl.offset;
+                const sp = off ? Math.hypot(Number(off.x) || 0, Number(off.y) || 0) * mScale : 0;
+                let duplicate = false;
+                for (let f = 0; f < families.length; f++) {
+                    const diff = Math.abs(Math.sin(ang - families[f].angle));
+                    if (diff < 0.15) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    families.push({ angle: ang, spacing: sp });
+                }
+            }
+        }
+
+        if (families.length === 0) {
+            const pName = String(patternName || "").toUpperCase();
+            let baseAng = (Number(patternAngle) || 0) * ocsFlip + matRot;
+            if (!pName || pName.indexOf("ANSI3") === 0 || pName.indexOf("AR-") === 0 || pName.indexOf("SACNCR") === 0 || pName.indexOf("JIS") === 0 || pName.indexOf("SLASH") >= 0) {
+                baseAng += Math.PI * 0.25;
+            }
+            families.push({ angle: baseAng, spacing: 0 });
+            if (pName === "ANSI37" || pName.indexOf("NET") === 0 || pName.indexOf("BOX") >= 0 || pName.indexOf("CROSS") >= 0 || pName.indexOf("SQUARE") >= 0 || pName.indexOf("HONEY") >= 0 || pName.indexOf("BRICK") >= 0 || pName.indexOf("GRATE") >= 0 || pName.indexOf("PLAST") >= 0) {
+                families.push({ angle: baseAng + Math.PI * 0.5, spacing: 0 });
+            }
+        }
+
+        const numEdges = edges.length >>> 2;
+        const rotEdges = new Float64Array(edges.length);
+
+        for (let f = 0; f < families.length; f++) {
+            if (outEntities.length >= maxEntities) break;
+            const fam = families[f];
+            const cosA = Math.cos(fam.angle);
+            const sinA = Math.sin(fam.angle);
+
+            let vMin = Infinity, vMax = -Infinity;
+            for (let e = 0; e < numEdges; e++) {
+                const idx = e * 4;
+                const x1 = edges[idx], y1 = edges[idx + 1];
+                const x2 = edges[idx + 2], y2 = edges[idx + 3];
+                const u1 = x1 * cosA + y1 * sinA;
+                const v1 = -x1 * sinA + y1 * cosA;
+                const u2 = x2 * cosA + y2 * sinA;
+                const v2 = -x2 * sinA + y2 * cosA;
+                rotEdges[idx] = u1;
+                rotEdges[idx + 1] = v1;
+                rotEdges[idx + 2] = u2;
+                rotEdges[idx + 3] = v2;
+                if (v1 < vMin) vMin = v1;
+                if (v1 > vMax) vMax = v1;
+                if (v2 < vMin) vMin = v2;
+                if (v2 > vMax) vMax = v2;
+            }
+
+            const vSpan = vMax - vMin;
+            if (!(vSpan > 1e-4)) continue;
+
+            const minStep = vSpan / 50.0;
+            const maxStep = vSpan / 3.5;
+            let step = (fam.spacing > 1e-4) ? fam.spacing : (vSpan / 14.0);
+            if (step < minStep) step = minStep;
+            if (step > maxStep) step = vSpan / 12.0;
+
+            for (let v = vMin + step * 0.45; v < vMax - step * 0.05; v += step) {
+                if (outEntities.length >= maxEntities) break;
+                const uHits = [];
+                for (let e = 0; e < numEdges; e++) {
+                    const idx = e * 4;
+                    const v1 = rotEdges[idx + 1];
+                    const v2 = rotEdges[idx + 3];
+                    if ((v1 <= v && v2 > v) || (v2 <= v && v1 > v)) {
+                        const u1 = rotEdges[idx];
+                        const u2 = rotEdges[idx + 2];
+                        const t = (v - v1) / (v2 - v1);
+                        uHits.push(u1 + t * (u2 - u1));
+                    }
+                }
+                if (uHits.length < 2) continue;
+                uHits.sort(function(a, b) { return a - b; });
+                for (let k = 0; k + 1 < uHits.length; k += 2) {
+                    const ua = uHits[k];
+                    const ub = uHits[k + 1];
+                    if (ub - ua <= 1e-4) continue;
+                    const x1 = ua * cosA - v * sinA;
+                    const y1 = ua * sinA + v * cosA;
+                    const x2 = ub * cosA - v * sinA;
+                    const y2 = ub * sinA + v * cosA;
+                    outEntities.push([0, layerIdx, cOverride, r2(x1), r2(y1), r2(x2), r2(y2), 1]);
+                }
+            }
+        }
+    }
+
+    window.parseCurrentDwg = async function(jobId) {
+        let ptr = 0;
+        let libredwg = null;
+        try {
+            libredwg = await ensureEngine();
+            const wasmMod = wasmModInstance;
+            let buf = null;
+            try {
+                const resp = await fetch("https://dwgengine.local/current.dwg?job=" + jobId, {
+                    cache: "no-store"
+                });
+                if (resp.ok || resp.status === 0) {
+                    const candidate = await resp.arrayBuffer();
+                    if (candidate && candidate.byteLength >= 32) {
+                        buf = candidate;
+                    }
+                }
+            } catch (fetchErr) {}
+
+            // Direct JavascriptInterface fallback if WebView fetch returned empty
+            if ((!buf || buf.byteLength < 32) && window.AndroidDwgBridge && window.AndroidDwgBridge.getDwgBase64) {
+                const b64 = window.AndroidDwgBridge.getDwgBase64();
+                if (b64 && b64.length > 0) {
+                    const binStr = atob(b64);
+                    const len = binStr.length;
+                    const bytes = new Uint8Array(len);
+                    for (let i = 0; i < len; i++) {
+                        bytes[i] = binStr.charCodeAt(i);
+                    }
+                    buf = bytes.buffer;
+                }
+            }
+
+            if (!buf || buf.byteLength < 32) {
+                throw new Error("DWG dosya verisi boş veya çok kısa (" + (buf ? buf.byteLength : 0) + " bayt).");
+            }
+            ptr = libredwg.dwg_read_data(buf, 0);
+            if (!ptr) {
+                throw new Error("LibreDWG dosyayı çözemedi (ptr=0).");
+            }
+
+            let verInfo = null;
+            try {
+                verInfo = libredwg.dwg_get_version_type(ptr);
+            } catch (e) {}
+
+            let payload = null;
+            if (wasmMod && wasmMod.HEAPF64 && wasmMod.HEAPU32) {
+                try {
+                    payload = extractAndFlattenDirect(libredwg, wasmMod, ptr, verInfo);
+                } catch (_fastErr) {
+                    payload = null;
+                }
+            }
+
+            // Fallback to full converter only if direct heap extractor found 0 entities and 0 xrefs
+            if (!payload || (payload.entities.length === 0 && payload.xrefs.length === 0)) {
+                try {
+                    const cp = libredwg.dwg_get_codepage(ptr);
+                    if (cp === 30 || cp === 22 || cp === 33 || !cp) {
+                        libredwg.decoder = new TextDecoder("windows-1254");
+                    }
+                } catch (_e) {}
+                const db = libredwg.convert(ptr);
+                payload = flattenDatabase(db, verInfo);
+            }
+
+            const jsonStr = JSON.stringify(payload);
+
+            const chunkSize = 1000000;
+            for (let offset = 0; offset < jsonStr.length; offset += chunkSize) {
+                window.AndroidDwgBridge.onJsonChunk(
+                    jobId,
+                    jsonStr.substring(offset, Math.min(jsonStr.length, offset + chunkSize))
+                );
+            }
+            window.AndroidDwgBridge.onParseSuccess(jobId);
+
+            // Free WASM Dwg_Data asynchronously after notifying Kotlin so UI decoding starts immediately
+            const ptrToFree = ptr;
+            ptr = 0;
+            setTimeout(function() {
+                try {
+                    libredwg.dwg_free(ptrToFree);
+                } catch (_e) {}
+            }, 0);
+        } catch (err) {
+            if (ptr && libredwg) {
+                try { libredwg.dwg_free(ptr); } catch (_e) {}
+            }
+            window.AndroidDwgBridge.onParseError(jobId, String(err && err.message ? err.message : err));
+        }
+    };
+
+    /**
+     * Direct WASM Heap Extractor + Lazy Block Cache.
+     * Bypasses libredwg.convert() overhead (unused blocks, PaperSpace, XRECORDs, DICTIONARYs, XDATA, Embind allocations).
+     */
+    function extractAndFlattenDirect(libredwg, wasmMod, ptr, verInfo) {
+        const pkg = window["libredwg-web"];
+        const codepage = libredwg.dwg_get_codepage(ptr);
+        let encoding = pkg.dwgCodePageToEncoding ? pkg.dwgCodePageToEncoding(codepage) : "windows-1254";
+        if (!encoding || encoding === "windows-1252" || encoding === "iso-8859-1" || encoding === "us-ascii" || codepage === 30 || codepage === 22 || codepage === 33) {
+            encoding = "windows-1254";
+        }
+        try {
+            libredwg.decoder = new TextDecoder(encoding);
+        } catch (_e) {
+            libredwg.decoder = new TextDecoder("utf-8");
+        }
+
+        const insUnits = libredwg.dwg_dynapi_header_data(ptr, "INSUNITS") || 0;
+
+        const layerByObj = new Map();
+        const layerByHandle = new Map();
+        const layerMap = new Map();
+        const layersOut = [];
+
+        function getLayerIdx(name) {
+            const cleanName = (name && String(name).trim()) ? String(name).trim() : "0";
+            let idx = layerMap.get(cleanName);
+            if (idx !== undefined) return idx;
+            idx = layersOut.length;
+            layerMap.set(cleanName, idx);
+            layersOut.push([cleanName, 7, 0, 1]);
+            return idx;
+        }
+        getLayerIdx("0");
+
+        const numObj = wasmMod.dwg_get_num_objects(ptr);
+        const blockHeaderObjs = [];
+        const dictOwnerByHandle = new Map();
+        const rawSpatialFilters = [];
+        let initialView = null;
+        let activeViewportHandle = 0;
+        let u32 = wasmMod.HEAPU32;
+
+        // First quick pass: layers, block headers, VPORT (*ACTIVE), LAYOUT, DICTIONARY, and SPATIAL_FILTER (XCLIP)
+        for (let i = 0; i < numObj; i++) {
+            const obj = wasmMod.dwg_get_object(ptr, i);
+            if (!obj) continue;
+            const ft = u32[(obj + 16) >>> 2];
+            if (ft === 51) { // DWG_TYPE_LAYER
+                const tio = wasmMod.dwg_object_to_object_tio(obj);
+                if (!tio) continue;
+                const name = libredwg.dwg_dynapi_entity_data(tio, "name");
+                if (!name) continue;
+                const handle = wasmMod.dwg_object_get_handle_object(obj);
+                const flag = libredwg.dwg_dynapi_entity_data(tio, "flag") || 0;
+                const frozen = libredwg.dwg_dynapi_entity_data(tio, "frozen");
+                const off = libredwg.dwg_dynapi_entity_data(tio, "off");
+                const color = libredwg.dwg_dynapi_entity_data(tio, "color");
+                const rawColorIdx = (color && typeof color.index === "number") ? color.index : 7;
+                let colorIndex = 7;
+                let rgbColor = 0;
+                if (color) {
+                    const method = color.method;
+                    if (method === 195 || ((color.rgb >>> 24) & 255) === 195) {
+                        colorIndex = color.rgb & 255;
+                    } else if (method === 194 || ((color.rgb >>> 24) & 255) === 194) {
+                        rgbColor = color.rgb & 0xFFFFFF;
+                    } else if (Math.abs(rawColorIdx) >= 1 && Math.abs(rawColorIdx) <= 255) {
+                        colorIndex = Math.abs(rawColorIdx);
+                    }
+                }
+                const isFrozen = Boolean(frozen) || ((flag & 1) !== 0);
+                const isOff = Boolean(off) || (rawColorIdx < 0);
+                const visible = (!isFrozen && !isOff) ? 1 : 0;
+                const idx = getLayerIdx(name);
+                layersOut[idx] = [name, Math.abs(colorIndex) || 7, (rgbColor > 0 && rgbColor !== 0xffffff) ? rgbColor : 0, visible];
+                layerByObj.set(obj, idx);
+                if (handle && handle.value != null) {
+                    layerByHandle.set(Number(handle.value), idx);
+                }
+                u32 = wasmMod.HEAPU32;
+            } else if (ft === 49) { // DWG_TYPE_BLOCK_HEADER
+                blockHeaderObjs.push(obj);
+            } else if (ft === 82) { // DWG_TYPE_LAYOUT
+                const tio = wasmMod.dwg_object_to_object_tio(obj);
+                if (tio) {
+                    const lName = String(libredwg.dwg_dynapi_entity_data(tio, "layout_name") || "").trim().toUpperCase();
+                    if (lName === "MODEL") {
+                        const avRef = libredwg.dwg_dynapi_entity_data(tio, "active_viewport");
+                        if (avRef) {
+                            const avId = wasmMod.dwg_ref_get_absref ? wasmMod.dwg_ref_get_absref(avRef) : 0;
+                            if (avId) activeViewportHandle = Number(avId);
+                        }
+                    }
+                }
+                u32 = wasmMod.HEAPU32;
+            } else if (ft === 65) { // DWG_TYPE_VPORT
+                const tio = wasmMod.dwg_object_to_object_tio(obj);
+                if (tio) {
+                    const vName = String(libredwg.dwg_dynapi_entity_data(tio, "name") || "").trim().toUpperCase();
+                    const viewHeight = Number(libredwg.dwg_dynapi_entity_data(tio, "VIEWSIZE")) || 0;
+                    if ((vName === "*ACTIVE" || !initialView) && viewHeight > 1e-4 && viewHeight < 1e11) {
+                        const viewCtr = libredwg.dwg_dynapi_entity_data(tio, "VIEWCTR");
+                        const viewTarget = libredwg.dwg_dynapi_entity_data(tio, "view_target");
+                        const viewDir = libredwg.dwg_dynapi_entity_data(tio, "VIEWDIR");
+                        const viewTwist = Number(libredwg.dwg_dynapi_entity_data(tio, "view_twist")) || 0;
+                        let aspect = Number(libredwg.dwg_dynapi_entity_data(tio, "aspect_ratio")) || 0;
+                        const ll = libredwg.dwg_dynapi_entity_data(tio, "lower_left");
+                        const ur = libredwg.dwg_dynapi_entity_data(tio, "upper_right");
+                        if (!(aspect > 0.05 && aspect < 20.0) && ll && ur && (ur.y - ll.y) > 1e-3) {
+                            aspect = (ur.x - ll.x) / (ur.y - ll.y);
+                        }
+                        const isTopDown = !viewDir || (Math.hypot(Number(viewDir.x) || 0, Number(viewDir.y) || 0) < 0.05);
+                        if (isTopDown && viewCtr && Number.isFinite(viewCtr.x) && Number.isFinite(viewCtr.y)) {
+                            const cxDcs = Number(viewCtr.x) || 0;
+                            const cyDcs = Number(viewCtr.y) || 0;
+                            const tx = viewTarget ? (Number(viewTarget.x) || 0) : 0;
+                            const ty = viewTarget ? (Number(viewTarget.y) || 0) : 0;
+                            const cosT = Math.cos(viewTwist);
+                            const sinT = Math.sin(viewTwist);
+                            const wcsX = tx + cxDcs * cosT + cyDcs * sinT;
+                            const wcsY = ty - cxDcs * sinT + cyDcs * cosT;
+                            const handle = wasmMod.dwg_object_get_handle_object(obj);
+                            const hVal = handle && handle.value != null ? Number(handle.value) : 0;
+                            const isPrimary = (activeViewportHandle > 0 && hVal === activeViewportHandle) ||
+                                (vName === "*ACTIVE" && (!initialView || !initialView._isActive));
+                            if (isPrimary || !initialView) {
+                                initialView = [r2(wcsX), r2(wcsY), r2(viewHeight), r2(aspect > 0.05 && aspect < 20.0 ? aspect : 0)];
+                                initialView._isActive = (vName === "*ACTIVE");
+                            }
+                        }
+                    }
+                }
+                u32 = wasmMod.HEAPU32;
+            } else if (ft === 42) { // DWG_TYPE_DICTIONARY
+                const handle = wasmMod.dwg_object_get_handle_object(obj);
+                const objTio = wasmMod.dwg_object_get_tio(obj);
+                const owner = objTio ? wasmMod.dwg_object_object_get_ownerhandle_object(objTio) : null;
+                const hVal = handle && handle.value != null ? Number(handle.value) : 0;
+                const oVal = owner && owner.absolute_ref != null ? Number(owner.absolute_ref) : 0;
+                if (hVal && oVal) {
+                    dictOwnerByHandle.set(hVal, oVal);
+                }
+                const tio = wasmMod.dwg_object_to_object_tio(obj);
+                if (tio && hVal) {
+                    const numItems = libredwg.dwg_dynapi_entity_data(tio, "numitems") || 0;
+                    const itemHandlesPtr = libredwg.dwg_dynapi_entity_data(tio, "itemhandles");
+                    if (numItems > 0 && numItems <= 256 && itemHandlesPtr) {
+                        const refs = libredwg.dwg_ptr_to_object_ref_array(itemHandlesPtr, numItems);
+                        if (Array.isArray(refs)) {
+                            for (let r = 0; r < refs.length; r++) {
+                                const childRef = refs[r] && refs[r].absolute_ref != null ? Number(refs[r].absolute_ref) : 0;
+                                if (childRef && !dictOwnerByHandle.has(childRef)) {
+                                    dictOwnerByHandle.set(childRef, hVal);
+                                }
+                            }
+                        }
+                    }
+                }
+                u32 = wasmMod.HEAPU32;
+            } else if (ft === 715) { // DWG_TYPE_SPATIAL_FILTER (XCLIP)
+                const tio = wasmMod.dwg_object_to_object_tio(obj);
+                if (tio) {
+                    const displayOn = libredwg.dwg_dynapi_entity_data(tio, "display_boundary_on");
+                    const clipOn = libredwg.dwg_dynapi_entity_data(tio, "clip_on");
+                    const numVerts = libredwg.dwg_dynapi_entity_data(tio, "num_clip_verts") || 0;
+                    const vertsPtr = libredwg.dwg_dynapi_entity_data(tio, "clip_verts");
+                    if ((displayOn !== 0 && clipOn !== 0) && numVerts >= 2 && numVerts <= 512 && vertsPtr) {
+                        const pts = libredwg.dwg_ptr_to_point2d_array(vertsPtr, numVerts);
+                        if (Array.isArray(pts) && pts.length >= 2) {
+                            const handle = wasmMod.dwg_object_get_handle_object(obj);
+                            const objTio = wasmMod.dwg_object_get_tio(obj);
+                            const owner = objTio ? wasmMod.dwg_object_object_get_ownerhandle_object(objTio) : null;
+                            const hVal = handle && handle.value != null ? Number(handle.value) : 0;
+                            const oVal = owner && owner.absolute_ref != null ? Number(owner.absolute_ref) : 0;
+                            rawSpatialFilters.push({ hVal: hVal, oVal: oVal, pts: pts });
+                        }
+                    }
+                }
+                u32 = wasmMod.HEAPU32;
+            }
+        }
+
+        if (!initialView) {
+            try {
+                const hViewSize = Number(libredwg.dwg_dynapi_header_data(ptr, "VIEWSIZE")) || 0;
+                const hViewCtr = libredwg.dwg_dynapi_header_data(ptr, "VIEWCTR");
+                if (hViewSize > 1e-4 && hViewSize < 1e11 && hViewCtr && Number.isFinite(hViewCtr.x) && Number.isFinite(hViewCtr.y)) {
+                    initialView = [r2(hViewCtr.x), r2(hViewCtr.y), r2(hViewSize), 0];
+                }
+            } catch (_e) {}
+        }
+
+        const spatialFilterByHandle = new Map();
+        for (let s = 0; s < rawSpatialFilters.length; s++) {
+            const sf = rawSpatialFilters[s];
+            if (sf.hVal) spatialFilterByHandle.set(sf.hVal, sf.pts);
+            let cur = sf.oVal;
+            for (let hop = 0; hop < 4 && cur; hop++) {
+                spatialFilterByHandle.set(cur, sf.pts);
+                cur = dictOwnerByHandle.get(cur) || 0;
+            }
+        }
+
+        const blockByObj = new Map();
+        const blockByName = new Map();
+        let modelSpaceEntry = null;
+        const xrefMap = new Map();
+
+        function getOrInitBlockEntry(obj) {
+            let entry = blockByObj.get(obj);
+            if (entry) return entry;
+            const tio = wasmMod.dwg_object_to_object_tio(obj);
+            if (!tio) return null;
+            const block = libredwg.dwg_entity_block_header_get_block(tio);
+            const name = String((block && block.name) || libredwg.dwg_dynapi_entity_data(tio, "name") || "");
+            const flags = libredwg.dwg_dynapi_entity_data(tio, "flag") || 0;
+            const rawXp = (block && block.xref_pname) || libredwg.dwg_dynapi_entity_data(tio, "xref_pname") || "";
+            const cleanXp = (rawXp && rawXp !== "Acad:XRef") ? String(rawXp).trim() : "";
+            const isXref = ((flags & 4) !== 0 || (flags & 8) !== 0 || cleanXp.toLowerCase().endsWith(".dwg") || cleanXp.toLowerCase().endsWith(".dxf"));
+            const basePt = (block && block.base_pt) || { x: 0, y: 0 };
+
+            entry = {
+                obj: obj,
+                tio: tio,
+                name: name,
+                baseX: basePt.x || 0,
+                baseY: basePt.y || 0,
+                flags: flags,
+                xrefPath: cleanXp,
+                isXref: isXref,
+                parsedEntities: null
+            };
+            blockByObj.set(obj, entry);
+            if (name) {
+                blockByName.set(name, entry);
+                blockByName.set(name.toUpperCase(), entry);
+            }
+            return entry;
+        }
+
+        const msObj = wasmMod.dwg_model_space_object(ptr);
+        if (msObj) {
+            modelSpaceEntry = getOrInitBlockEntry(msObj);
+        }
+        for (let i = 0; i < blockHeaderObjs.length; i++) {
+            const obj = blockHeaderObjs[i];
+            const tio = wasmMod.dwg_object_to_object_tio(obj);
+            if (!tio) continue;
+            const flags = libredwg.dwg_dynapi_entity_data(tio, "flag") || 0;
+            if ((flags & 12) !== 0 || !modelSpaceEntry) {
+                const entry = getOrInitBlockEntry(obj);
+                if (entry) {
+                    if (!modelSpaceEntry && entry.name.toUpperCase() === "*MODEL_SPACE") {
+                        modelSpaceEntry = entry;
+                    }
+                    if (entry.isXref && !entry.name.startsWith("*") && !wasmMod.get_first_owned_entity(obj)) {
+                        xrefMap.set(entry.name, {
+                            blockName: entry.name,
+                            xrefPath: entry.xrefPath,
+                            inserts: []
+                        });
+                    }
+                }
+            }
+        }
+
+        function readRawEntity(objectPtr) {
+            let f64 = wasmMod.HEAPF64;
+            let u32 = wasmMod.HEAPU32;
+            let u16 = wasmMod.HEAPU16;
+            let i16 = wasmMod.HEAP16;
+            let u8 = wasmMod.HEAPU8;
+
+            const ft = u32[(objectPtr + 16) >>> 2];
+            switch (ft) {
+                case 19: case 77: case 17: case 18: case 15: case 16:
+                case 1: case 2: case 44: case 7:
+                case 20: case 21: case 22: case 23: case 24: case 25: case 26:
+                case 28: case 31: case 32: case 35: case 36: case 45: case 47: case 78:
+                    break;
+                default:
+                    return null;
+            }
+
+            const ent = u32[(objectPtr + 32) >>> 2];
+            if (!ent) return null;
+            if (u16[(ent + 104) >>> 1] !== 0) return null; // invisible entity
+            const tio = u32[(ent + 4) >>> 2];
+            if (!tio) return null;
+
+            const layerRefPtr = u32[(ent + 164) >>> 2];
+            let layerIdx = 0;
+            if (layerRefPtr) {
+                const lObj = u32[layerRefPtr >>> 2];
+                if (lObj) {
+                    const mapped = layerByObj.get(lObj);
+                    if (mapped !== undefined) layerIdx = mapped;
+                } else {
+                    const hVal = u32[(layerRefPtr + 16) >>> 2];
+                    if (hVal) {
+                        const mapped = layerByHandle.get(hVal);
+                        if (mapped !== undefined) layerIdx = mapped;
+                    }
+                }
+            }
+
+            const cIndex = i16[(ent + 48) >>> 1];
+            const cRgb = u32[(ent + 56) >>> 2];
+            let cOverride = 0;
+            if (((cRgb >>> 24) & 255) === 194) {
+                const rgb = cRgb & 0xFFFFFF;
+                if (rgb > 0) cOverride = (0xFF000000 | rgb) >>> 0;
+            } else if (cIndex > 0 && cIndex < 256) {
+                cOverride = cIndex;
+            }
+
+            if (ft === 19) { // LINE
+                return {
+                    t: 0, layerIdx: layerIdx, cOverride: cOverride,
+                    x1: f64[(tio + 8) >>> 3], y1: f64[(tio + 16) >>> 3],
+                    x2: f64[(tio + 32) >>> 3], y2: f64[(tio + 40) >>> 3]
+                };
+            }
+            if (ft === 77) { // LWPOLYLINE
+                const numPts = u32[(tio + 56) >>> 2];
+                if (numPts < 2) return null;
+                const ptsPtr = u32[(tio + 60) >>> 2];
+                if (!ptsPtr) return null;
+                const closed = (u16[(tio + 4) >>> 1] & 1) !== 0 ? 1 : 0;
+                const ocsFlip = f64[(tio + 48) >>> 3] < 0 ? -1 : 1;
+                const numBulges = u32[(tio + 64) >>> 2];
+                const bulgesPtr = numBulges > 0 ? u32[(tio + 68) >>> 2] : 0;
+                const xy = new Float64Array(numPts * 2);
+                const baseIdx = ptsPtr >>> 3;
+                for (let k = 0; k < numPts * 2; k++) {
+                    xy[k] = f64[baseIdx + k];
+                }
+                let bulges = null;
+                if (numBulges > 0 && bulgesPtr) {
+                    bulges = new Float64Array(numBulges);
+                    const bIdx = bulgesPtr >>> 3;
+                    for (let k = 0; k < numBulges; k++) {
+                        bulges[k] = f64[bIdx + k];
+                    }
+                }
+                return { t: 1, layerIdx: layerIdx, cOverride: cOverride, closed: closed, ocsFlip: ocsFlip, numPts: numPts, xy: xy, bulges: bulges };
+            }
+            if (ft === 18) { // CIRCLE
+                const r = f64[(tio + 32) >>> 3];
+                if (!(r > 0)) return null;
+                return {
+                    t: 2, layerIdx: layerIdx, cOverride: cOverride,
+                    cx: f64[(tio + 8) >>> 3], cy: f64[(tio + 16) >>> 3],
+                    r: r, ocsFlip: f64[(tio + 64) >>> 3] < 0 ? -1 : 1
+                };
+            }
+            if (ft === 17) { // ARC
+                const r = f64[(tio + 32) >>> 3];
+                if (!(r > 0)) return null;
+                return {
+                    t: 3, layerIdx: layerIdx, cOverride: cOverride,
+                    cx: f64[(tio + 8) >>> 3], cy: f64[(tio + 16) >>> 3],
+                    r: r, ocsFlip: f64[(tio + 64) >>> 3] < 0 ? -1 : 1,
+                    startAngle: f64[(tio + 72) >>> 3], endAngle: f64[(tio + 80) >>> 3]
+                };
+            }
+            if (ft === 7) { // INSERT
+                const insX = f64[(tio + 8) >>> 3];
+                const insY = f64[(tio + 16) >>> 3];
+                const xScale = f64[(tio + 40) >>> 3];
+                const yScale = f64[(tio + 48) >>> 3];
+                const rotation = f64[(tio + 64) >>> 3];
+                const ocsFlip = f64[(tio + 88) >>> 3] < 0 ? -1 : 1;
+                const hasAttribs = u8[tio + 96];
+                const bhRef = u32[(tio + 104) >>> 2];
+                let blkEntry = null;
+                if (bhRef) {
+                    const bhObj = u32[bhRef >>> 2] || wasmMod.dwg_ref_get_object(bhRef);
+                    if (bhObj) blkEntry = getOrInitBlockEntry(bhObj);
+                }
+                let clipVerts = null;
+                if (spatialFilterByHandle.size > 0) {
+                    const xdic = wasmMod.dwg_object_entity_get_xdicobjhandle_object ? wasmMod.dwg_object_entity_get_xdicobjhandle_object(ent) : null;
+                    const xdicId = xdic && xdic.absolute_ref != null ? Number(xdic.absolute_ref) : 0;
+                    if (xdicId && spatialFilterByHandle.has(xdicId)) {
+                        clipVerts = spatialFilterByHandle.get(xdicId);
+                    } else {
+                        const entH = wasmMod.dwg_object_get_handle_object(objectPtr);
+                        const entId = entH && entH.value != null ? Number(entH.value) : 0;
+                        if (entId && spatialFilterByHandle.has(entId)) {
+                            clipVerts = spatialFilterByHandle.get(entId);
+                        }
+                    }
+                    f64 = wasmMod.HEAPF64;
+                    u32 = wasmMod.HEAPU32;
+                    u16 = wasmMod.HEAPU16;
+                    i16 = wasmMod.HEAP16;
+                    u8 = wasmMod.HEAPU8;
+                }
+                let attribs = null;
+                if (hasAttribs) {
+                    const attribPtrs = libredwg.dwg_entity_insert_get_attribs(tio) || [];
+                    if (attribPtrs.length > 0) {
+                        attribs = [];
+                        for (let k = 0; k < attribPtrs.length; k++) {
+                            const a = readRawEntity(attribPtrs[k]);
+                            if (a) attribs.push(a);
+                        }
+                    }
+                }
+                return {
+                    t: 7, layerIdx: layerIdx, cOverride: cOverride, blkEntry: blkEntry,
+                    insX: insX, insY: insY, xScale: xScale, yScale: yScale,
+                    rotation: rotation, ocsFlip: ocsFlip, attribs: attribs, clipVerts: clipVerts
+                };
+            }
+            if (ft >= 20 && ft <= 26) { // DIMENSION
+                const blockRef = u32[(tio + 188) >>> 2];
+                let blkEntry = null;
+                if (blockRef) {
+                    const bhObj = u32[blockRef >>> 2] || wasmMod.dwg_ref_get_object(blockRef);
+                    if (bhObj) blkEntry = getOrInitBlockEntry(bhObj);
+                }
+                return { t: 6, layerIdx: layerIdx, cOverride: cOverride, blkEntry: blkEntry };
+            }
+            if (ft === 15) { // POLYLINE_2D
+                const closed = (u16[(tio + 28) >>> 1] & 1) !== 0 ? 1 : 0;
+                const ocsFlip = f64[(tio + 80) >>> 3] < 0 ? -1 : 1;
+                const numOwned = u32[(tio + 8) >>> 2];
+                const vertexArrPtr = u32[(tio + 20) >>> 2];
+                const pts = [];
+                let bulges = null;
+                if (numOwned > 0 && vertexArrPtr) {
+                    for (let k = 0; k < numOwned; k++) {
+                        const vRef = u32[(vertexArrPtr + k * 4) >>> 2];
+                        const vObj = vRef ? u32[vRef >>> 2] : 0;
+                        if (!vObj) continue;
+                        if (u32[(vObj + 16) >>> 2] === 10) {
+                            const vEnt = u32[(vObj + 32) >>> 2];
+                            const vTio = u32[(vEnt + 4) >>> 2];
+                            pts.push(f64[(vTio + 8) >>> 3], f64[(vTio + 16) >>> 3]);
+                            const b = f64[(vTio + 56) >>> 3];
+                            if (b && Math.abs(b) >= 0.01) {
+                                if (!bulges) bulges = [];
+                                bulges[(pts.length >>> 1) - 1] = b;
+                            }
+                        }
+                    }
+                } else {
+                    let vObj = wasmMod.get_first_owned_entity(objectPtr);
+                    while (vObj) {
+                        if (u32[(vObj + 16) >>> 2] === 10) {
+                            const vEnt = u32[(vObj + 32) >>> 2];
+                            const vTio = u32[(vEnt + 4) >>> 2];
+                            pts.push(f64[(vTio + 8) >>> 3], f64[(vTio + 16) >>> 3]);
+                            const b = f64[(vTio + 56) >>> 3];
+                            if (b && Math.abs(b) >= 0.01) {
+                                if (!bulges) bulges = [];
+                                bulges[(pts.length >>> 1) - 1] = b;
+                            }
+                        }
+                        vObj = wasmMod.get_next_owned_entity(objectPtr, vObj);
+                    }
+                }
+                const numPts = pts.length >>> 1;
+                if (numPts < 2) return null;
+                return { t: 1, layerIdx: layerIdx, cOverride: cOverride, closed: closed, ocsFlip: ocsFlip, numPts: numPts, xy: pts, bulges: bulges };
+            }
+            if (ft === 16) { // POLYLINE_3D
+                const closed = (u8[tio + 48] & 1) !== 0 ? 1 : 0;
+                const numOwned = u32[(tio + 8) >>> 2];
+                const vertexArrPtr = u32[(tio + 20) >>> 2];
+                const pts = [];
+                if (numOwned > 0 && vertexArrPtr) {
+                    for (let k = 0; k < numOwned; k++) {
+                        const vRef = u32[(vertexArrPtr + k * 4) >>> 2];
+                        const vObj = vRef ? u32[vRef >>> 2] : 0;
+                        if (!vObj) continue;
+                        if (u32[(vObj + 16) >>> 2] === 11) {
+                            const vEnt = u32[(vObj + 32) >>> 2];
+                            const vTio = u32[(vEnt + 4) >>> 2];
+                            pts.push(f64[(vTio + 8) >>> 3], f64[(vTio + 16) >>> 3]);
+                        }
+                    }
+                }
+                const numPts = pts.length >>> 1;
+                if (numPts < 2) return null;
+                return { t: 1, layerIdx: layerIdx, cOverride: cOverride, closed: closed, ocsFlip: 1, numPts: numPts, xy: pts, bulges: null };
+            }
+            if (ft === 31 || ft === 32) { // SOLID, TRACE (corners 3 and 4 swapped in AutoCAD SOLID)
+                return {
+                    t: 5, layerIdx: layerIdx, cOverride: cOverride,
+                    x1: f64[(tio + 24) >>> 3], y1: f64[(tio + 32) >>> 3],
+                    x2: f64[(tio + 40) >>> 3], y2: f64[(tio + 48) >>> 3],
+                    x3: f64[(tio + 72) >>> 3], y3: f64[(tio + 80) >>> 3],
+                    x4: f64[(tio + 56) >>> 3], y4: f64[(tio + 64) >>> 3]
+                };
+            }
+            if (ft === 28) { // 3DFACE
+                return {
+                    t: 5, layerIdx: layerIdx, cOverride: cOverride,
+                    x1: f64[(tio + 8) >>> 3], y1: f64[(tio + 16) >>> 3],
+                    x2: f64[(tio + 32) >>> 3], y2: f64[(tio + 40) >>> 3],
+                    x3: f64[(tio + 56) >>> 3], y3: f64[(tio + 64) >>> 3],
+                    x4: f64[(tio + 80) >>> 3], y4: f64[(tio + 88) >>> 3]
+                };
+            }
+            if (ft === 1 || ft === 2) { // TEXT or ATTRIB
+                if (ft === 2) {
+                    const flags = libredwg.dwg_dynapi_entity_data(tio, "flags") || 0;
+                    if ((flags & 1) !== 0) return null;
+                }
+                const rawStr = cleanCadText(libredwg.dwg_dynapi_entity_data(tio, "text_value"));
+                if (!rawStr) return null;
+                const sp = libredwg.dwg_dynapi_entity_data(tio, "ins_pt");
+                const ep = libredwg.dwg_dynapi_entity_data(tio, "alignment_pt");
+                const rotation = libredwg.dwg_dynapi_entity_data(tio, "rotation") || 0;
+                const textHeight = libredwg.dwg_dynapi_entity_data(tio, "height") || 1;
+                const xScale = libredwg.dwg_dynapi_entity_data(tio, "width_factor") || 1;
+                const halign = Number(libredwg.dwg_dynapi_entity_data(tio, "horiz_alignment")) || 0;
+                const valign = Number(libredwg.dwg_dynapi_entity_data(tio, "vert_alignment")) || 0;
+                const ext = libredwg.dwg_dynapi_entity_data(tio, "extrusion");
+                let anchorX = null, anchorY = null, hAlignOut = 0, vAlignOut = 0, widthFactor = 1.0;
+                const hasEp = ep && (Math.abs(ep.x) > 1e-6 || Math.abs(ep.y) > 1e-6);
+                if ((halign === 3 || halign === 5) && sp && hasEp) {
+                    anchorX = (sp.x + ep.x) * 0.5;
+                    anchorY = (sp.y + ep.y) * 0.5;
+                    hAlignOut = 1;
+                    vAlignOut = 0;
+                } else if ((halign !== 0 || valign !== 0) && hasEp) {
+                    anchorX = ep.x;
+                    anchorY = ep.y;
+                    hAlignOut = (halign === 1 || halign === 4) ? 1 : (halign === 2 ? 2 : 0);
+                    vAlignOut = (halign === 4 || valign === 2) ? 2 : (valign === 3 ? 3 : (valign === 1 ? 1 : 0));
+                } else if (sp) {
+                    anchorX = sp.x;
+                    anchorY = sp.y;
+                }
+                if (xScale > 0.1 && xScale < 5.0) widthFactor = Number(xScale);
+                if (anchorX == null || anchorY == null) return null;
+                const ocsFlip = (ext && ext.z < 0) ? -1 : 1;
+                return {
+                    t: 4, layerIdx: layerIdx, cOverride: cOverride,
+                    anchorX: anchorX, anchorY: anchorY, ocsFlip: ocsFlip,
+                    textHeight: Math.max(0.001, textHeight),
+                    rotDeg: radToDeg(rotation) * ocsFlip,
+                    rawStr: rawStr, hAlignOut: hAlignOut, vAlignOut: vAlignOut, widthFactor: widthFactor
+                };
+            }
+            if (ft === 44) { // MTEXT
+                const rawStr = cleanCadText(libredwg.dwg_dynapi_entity_data(tio, "text"));
+                if (!rawStr) return null;
+                const pt = libredwg.dwg_dynapi_entity_data(tio, "ins_pt");
+                if (!pt) return null;
+                const textHeight = libredwg.dwg_dynapi_entity_data(tio, "text_height") || 1;
+                const att = Number(libredwg.dwg_dynapi_entity_data(tio, "attachment")) || 1;
+                const ext = libredwg.dwg_dynapi_entity_data(tio, "extrusion");
+                const dir = libredwg.dwg_dynapi_entity_data(tio, "x_axis_dir");
+                const ocsFlip = (ext && ext.z < 0) ? -1 : 1;
+                const hAlignOut = (att === 2 || att === 5 || att === 8) ? 1 : ((att === 3 || att === 6 || att === 9) ? 2 : 0);
+                const vAlignOut = (att >= 1 && att <= 3) ? 3 : ((att >= 4 && att <= 6) ? 2 : 1);
+                let rotDeg = 0;
+                if (dir && (dir.x || dir.y)) {
+                    rotDeg = Math.atan2(dir.y, dir.x * ocsFlip) * 180.0 / Math.PI;
+                }
+                return {
+                    t: 4, layerIdx: layerIdx, cOverride: cOverride,
+                    anchorX: pt.x, anchorY: pt.y, ocsFlip: ocsFlip,
+                    textHeight: Math.max(0.001, textHeight),
+                    rotDeg: rotDeg, rawStr: rawStr, hAlignOut: hAlignOut, vAlignOut: vAlignOut, widthFactor: 1.0
+                };
+            }
+            if (ft === 35) { // ELLIPSE
+                const center = libredwg.dwg_dynapi_entity_data(tio, "center");
+                const maj = libredwg.dwg_dynapi_entity_data(tio, "sm_axis");
+                if (!center || !maj) return null;
+                const ratio = libredwg.dwg_dynapi_entity_data(tio, "axis_ratio") || 0.5;
+                const startA = libredwg.dwg_dynapi_entity_data(tio, "start_angle") || 0;
+                let endA = libredwg.dwg_dynapi_entity_data(tio, "end_angle");
+                if (endA == null) endA = Math.PI * 2;
+                if (endA <= startA) endA += Math.PI * 2;
+                const majorR = Math.hypot(maj.x, maj.y);
+                const minorR = majorR * ratio;
+                const rot = Math.atan2(maj.y, maj.x);
+                const steps = 28;
+                const xy = new Float64Array((steps + 1) * 2);
+                for (let s = 0; s <= steps; s++) {
+                    const u = startA + ((endA - startA) * s) / steps;
+                    const ex = majorR * Math.cos(u);
+                    const ey = minorR * Math.sin(u);
+                    xy[s * 2] = center.x + ex * Math.cos(rot) - ey * Math.sin(rot);
+                    xy[s * 2 + 1] = center.y + ex * Math.sin(rot) + ey * Math.cos(rot);
+                }
+                return { t: 1, layerIdx: layerIdx, cOverride: cOverride, closed: 0, ocsFlip: 1, numPts: steps + 1, xy: xy, bulges: null };
+            }
+            if (ft === 36) { // SPLINE
+                const flag = libredwg.dwg_dynapi_entity_data(tio, "splineflags") || 0;
+                const closed = (flag & 1) ? 1 : 0;
+                const numFit = libredwg.dwg_dynapi_entity_data(tio, "num_fit_pts") || 0;
+                let srcPts = null;
+                let isCtrlOnly = false;
+                if (numFit >= 2) {
+                    const fitPtr = libredwg.dwg_dynapi_entity_data(tio, "fit_pts");
+                    if (fitPtr) srcPts = wasmMod.dwg_ptr_to_point3d_array(fitPtr, numFit);
+                }
+                if (!srcPts) {
+                    const numCtrl = libredwg.dwg_dynapi_entity_data(tio, "num_ctrl_pts") || 0;
+                    if (numCtrl >= 2) {
+                        const ctrlPtr = libredwg.dwg_dynapi_entity_data(tio, "ctrl_pts");
+                        if (ctrlPtr) {
+                            srcPts = wasmMod.dwg_ptr_to_point4d_array(ctrlPtr, numCtrl);
+                            isCtrlOnly = true;
+                        }
+                    }
+                }
+                if (!srcPts || srcPts.length < 2) return null;
+                if (isCtrlOnly && srcPts.length >= 3) {
+                    srcPts = smoothSplinePoints(srcPts, closed === 1);
+                }
+                const numPts = srcPts.length;
+                const xy = new Float64Array(numPts * 2);
+                for (let k = 0; k < numPts; k++) {
+                    xy[k * 2] = srcPts[k].x;
+                    xy[k * 2 + 1] = srcPts[k].y;
+                }
+                return { t: 1, layerIdx: layerIdx, cOverride: cOverride, closed: closed, ocsFlip: 1, numPts: numPts, xy: xy, bulges: null };
+            }
+            if (ft === 45) { // LEADER
+                const numPts = libredwg.dwg_dynapi_entity_data(tio, "num_points") || 0;
+                if (numPts < 2) return null;
+                const ptsPtr = libredwg.dwg_dynapi_entity_data(tio, "points");
+                const verts = ptsPtr ? wasmMod.dwg_ptr_to_point3d_array(ptsPtr, numPts) : null;
+                if (!verts || verts.length < 2) return null;
+                const xy = new Float64Array(verts.length * 2);
+                for (let k = 0; k < verts.length; k++) {
+                    xy[k * 2] = verts[k].x;
+                    xy[k * 2 + 1] = verts[k].y;
+                }
+                return { t: 1, layerIdx: layerIdx, cOverride: cOverride, closed: 0, ocsFlip: 1, numPts: verts.length, xy: xy, bulges: null };
+            }
+            if (ft === 47) { // MLINE
+                const numVerts = libredwg.dwg_dynapi_entity_data(tio, "num_verts") || 0;
+                if (numVerts < 2) return null;
+                const vertsPtr = libredwg.dwg_dynapi_entity_data(tio, "verts");
+                const mVerts = vertsPtr ? libredwg.dwg_ptr_to_mline_vertex_array(vertsPtr, numVerts) : null;
+                if (!mVerts || mVerts.length < 2) return null;
+                const flags = libredwg.dwg_dynapi_entity_data(tio, "flags") || 0;
+                const closed = (flags & 2) !== 0 ? 1 : 0;
+                const xy = new Float64Array(mVerts.length * 2);
+                for (let k = 0; k < mVerts.length; k++) {
+                    const v = mVerts[k].vertex;
+                    xy[k * 2] = v ? (v.x || 0) : 0;
+                    xy[k * 2 + 1] = v ? (v.y || 0) : 0;
+                }
+                return { t: 1, layerIdx: layerIdx, cOverride: cOverride, closed: closed, ocsFlip: 1, numPts: mVerts.length, xy: xy, bulges: null };
+            }
+            if (ft === 78) { // HATCH
+                const numPaths = libredwg.dwg_dynapi_entity_data(tio, "num_paths") || 0;
+                if (numPaths <= 0 || numPaths > 5000) return null;
+                const pathsPtr = libredwg.dwg_dynapi_entity_data(tio, "paths");
+                if (!pathsPtr) return null;
+                const rawPaths = libredwg.dwg_ptr_to_hatch_path_array(pathsPtr, numPaths);
+                if (!rawPaths || rawPaths.length === 0) return null;
+                const isSolidFill = (libredwg.dwg_dynapi_entity_data(tio, "is_solid_fill") || 0) !== 0;
+                const isGradient = (libredwg.dwg_dynapi_entity_data(tio, "is_gradient_fill") || 0) > 0;
+                const patternName = String(libredwg.dwg_dynapi_entity_data(tio, "name") || "");
+                const patternAngle = Number(libredwg.dwg_dynapi_entity_data(tio, "angle")) || 0;
+                const ext = libredwg.dwg_dynapi_entity_data(tio, "extrusion");
+                const ocsFlip = (ext && ext.z < 0) ? -1 : 1;
+                const numDeflines = libredwg.dwg_dynapi_entity_data(tio, "num_deflines") || 0;
+                const deflinesPtr = (numDeflines > 0 && numDeflines <= 64) ? libredwg.dwg_dynapi_entity_data(tio, "deflines") : 0;
+                const deflines = deflinesPtr ? libredwg.dwg_ptr_to_hatch_defline_array(deflinesPtr, numDeflines) : null;
+                const isSolid = isSolidFill || isGradient || patternName.trim().toUpperCase() === "SOLID";
+                return {
+                    t: 8,
+                    layerIdx: layerIdx,
+                    cOverride: cOverride,
+                    rawPaths: rawPaths,
+                    isSolid: isSolid,
+                    patternName: patternName,
+                    patternAngle: patternAngle,
+                    deflines: deflines,
+                    ocsFlip: ocsFlip
+                };
+            }
+            return null;
+        }
+
+        function getParsedBlockEntities(entry) {
+            if (entry.parsedEntities !== null) return entry.parsedEntities;
+            const parsed = [];
+            let next = wasmMod.get_first_owned_entity(entry.obj);
+            while (next) {
+                const e = readRawEntity(next);
+                if (e) parsed.push(e);
+                next = wasmMod.get_next_owned_entity(entry.obj, next);
+            }
+            if (parsed.length === 0 && entry.tio) {
+                const numOwned = libredwg.dwg_dynapi_entity_data(entry.tio, "num_owned") || 0;
+                const entitiesPtr = libredwg.dwg_dynapi_entity_data(entry.tio, "entities");
+                if (entitiesPtr && numOwned > 0) {
+                    const refs = wasmMod.dwg_ptr_to_object_ref_ptr_array(entitiesPtr, numOwned);
+                    for (let i = 0; i < numOwned; i++) {
+                        const o = wasmMod.dwg_ref_get_object(refs[i]);
+                        if (o) {
+                            const e = readRawEntity(o);
+                            if (e) parsed.push(e);
+                        }
+                    }
+                }
+            }
+            entry.parsedEntities = parsed;
+            return parsed;
+        }
+
+        const outEntities = [];
+        const MAX_OUTPUT_ENTITIES = 120000;
+
+        function multiplyMat(m1, m2) {
+            return [
+                m1[0] * m2[0] + m1[2] * m2[1],
+                m1[1] * m2[0] + m1[3] * m2[1],
+                m1[0] * m2[2] + m1[2] * m2[3],
+                m1[1] * m2[2] + m1[3] * m2[3],
+                m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+                m1[1] * m2[4] + m1[3] * m2[5] + m1[5]
+            ];
+        }
+
+        function applyPt(m, x, y) {
+            return [
+                m[0] * x + m[2] * y + m[4],
+                m[1] * x + m[3] * y + m[5]
+            ];
+        }
+
+        function matScale(m) {
+            return Math.hypot(m[0], m[1]);
+        }
+
+        function matRotDeg(m) {
+            return Math.atan2(m[1], m[0]) * 180.0 / Math.PI;
+        }
+
+        function clipLineSegmentToBox(x1, y1, x2, y2, box) {
+            const minX = box[0], minY = box[1], maxX = box[2], maxY = box[3];
+            if (x1 >= minX && x1 <= maxX && y1 >= minY && y1 <= maxY &&
+                x2 >= minX && x2 <= maxX && y2 >= minY && y2 <= maxY) {
+                return [x1, y1, x2, y2];
+            }
+            const dx = x2 - x1;
+            const dy = y2 - y1;
+            let t0 = 0.0;
+            let t1 = 1.0;
+            const p = [-dx, dx, -dy, dy];
+            const q = [x1 - minX, maxX - x1, y1 - minY, maxY - y1];
+            for (let edge = 0; edge < 4; edge++) {
+                const pe = p[edge];
+                const qe = q[edge];
+                if (Math.abs(pe) < 1e-9) {
+                    if (qe < 0) return null;
+                } else {
+                    const r = qe / pe;
+                    if (pe < 0) {
+                        if (r > t1) return null;
+                        if (r > t0) t0 = r;
+                    } else {
+                        if (r < t0) return null;
+                        if (r < t1) t1 = r;
+                    }
+                }
+            }
+            if (t0 > t1) return null;
+            return [
+                x1 + t0 * dx,
+                y1 + t0 * dy,
+                x1 + t1 * dx,
+                y1 + t1 * dy
+            ];
+        }
+
+        function computeWorldClipBox(clipVerts, childMat, parentClipBox) {
+            if (!Array.isArray(clipVerts) || clipVerts.length < 2) return parentClipBox;
+            let srcPts = clipVerts;
+            if (clipVerts.length === 2) {
+                const x0 = Number(clipVerts[0].x) || 0;
+                const y0 = Number(clipVerts[0].y) || 0;
+                const x1 = Number(clipVerts[1].x) || 0;
+                const y1 = Number(clipVerts[1].y) || 0;
+                srcPts = [
+                    { x: x0, y: y0 },
+                    { x: x1, y: y0 },
+                    { x: x1, y: y1 },
+                    { x: x0, y: y1 }
+                ];
+            }
+            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+            for (let i = 0; i < srcPts.length; i++) {
+                const p = srcPts[i];
+                if (!p) continue;
+                const wx = childMat[0] * p.x + childMat[2] * p.y + childMat[4];
+                const wy = childMat[1] * p.x + childMat[3] * p.y + childMat[5];
+                if (wx < minX) minX = wx;
+                if (wx > maxX) maxX = wx;
+                if (wy < minY) minY = wy;
+                if (wy > maxY) maxY = wy;
+            }
+            if (!Number.isFinite(minX) || !Number.isFinite(maxX) || (maxX - minX) < 1e-4 || (maxY - minY) < 1e-4) {
+                return parentClipBox;
+            }
+            const padX = (maxX - minX) * 0.01;
+            const padY = (maxY - minY) * 0.01;
+            let box = [minX - padX, minY - padY, maxX + padX, maxY + padY];
+            if (parentClipBox) {
+                box = [
+                    Math.max(box[0], parentClipBox[0]),
+                    Math.max(box[1], parentClipBox[1]),
+                    Math.min(box[2], parentClipBox[2]),
+                    Math.min(box[3], parentClipBox[3])
+                ];
+            }
+            return box;
+        }
+
+        function emitParsedList(entities, mat, inheritedLayerIdx, inheritedColor, depth, clipBox) {
+            if (!entities || depth > 5 || outEntities.length >= MAX_OUTPUT_ENTITIES) return;
+            const parentLayerHidden = (inheritedLayerIdx > 0 && layersOut[inheritedLayerIdx] && layersOut[inheritedLayerIdx][3] === 0);
+            for (let i = 0; i < entities.length; i++) {
+                if (outEntities.length >= MAX_OUTPUT_ENTITIES) break;
+                const ent = entities[i];
+                const layerIdx = parentLayerHidden
+                    ? inheritedLayerIdx
+                    : ((ent.layerIdx === 0 && inheritedLayerIdx > 0) ? inheritedLayerIdx : ent.layerIdx);
+                const cOverride = ent.cOverride || inheritedColor || 0;
+                const t = ent.t;
+
+                if (t === 0) { // LINE
+                    const x1 = mat[0] * ent.x1 + mat[2] * ent.y1 + mat[4];
+                    const y1 = mat[1] * ent.x1 + mat[3] * ent.y1 + mat[5];
+                    const x2 = mat[0] * ent.x2 + mat[2] * ent.y2 + mat[4];
+                    const y2 = mat[1] * ent.x2 + mat[3] * ent.y2 + mat[5];
+                    if (clipBox) {
+                        const cl = clipLineSegmentToBox(x1, y1, x2, y2, clipBox);
+                        if (!cl) continue;
+                        outEntities.push([0, layerIdx, cOverride, r2(cl[0]), r2(cl[1]), r2(cl[2]), r2(cl[3])]);
+                    } else {
+                        outEntities.push([0, layerIdx, cOverride, r2(x1), r2(y1), r2(x2), r2(y2)]);
+                    }
+                } else if (t === 1) { // LWPOLYLINE / POLYLINE
+                    const xy = ent.xy;
+                    const numPts = ent.numPts;
+                    const ocsFlip = ent.ocsFlip;
+                    const bulges = ent.bulges;
+                    const flatPts = [];
+                    const x0 = xy[0] * ocsFlip;
+                    const y0 = xy[1];
+                    flatPts.push(
+                        r2(mat[0] * x0 + mat[2] * y0 + mat[4]),
+                        r2(mat[1] * x0 + mat[3] * y0 + mat[5])
+                    );
+                    for (let k = 0; k < numPts - 1; k++) {
+                        const ax = xy[k * 2] * ocsFlip, ay = xy[k * 2 + 1];
+                        const bx = xy[(k + 1) * 2] * ocsFlip, by = xy[(k + 1) * 2 + 1];
+                        const paX = mat[0] * ax + mat[2] * ay + mat[4];
+                        const paY = mat[1] * ax + mat[3] * ay + mat[5];
+                        const pbX = mat[0] * bx + mat[2] * by + mat[4];
+                        const pbY = mat[1] * bx + mat[3] * by + mat[5];
+                        const b = bulges ? (bulges[k] || 0) * ocsFlip : 0;
+                        appendBulgeSegment(flatPts, paX, paY, pbX, pbY, b);
+                    }
+                    if (ent.closed && numPts > 2 && bulges) {
+                        const lastB = bulges[numPts - 1];
+                        if (lastB && Math.abs(lastB) >= 0.01) {
+                            const ax = xy[(numPts - 1) * 2] * ocsFlip, ay = xy[(numPts - 1) * 2 + 1];
+                            const paX = mat[0] * ax + mat[2] * ay + mat[4];
+                            const paY = mat[1] * ax + mat[3] * ay + mat[5];
+                            const pbX = mat[0] * x0 + mat[2] * y0 + mat[4];
+                            const pbY = mat[1] * x0 + mat[3] * y0 + mat[5];
+                            appendBulgeSegment(flatPts, paX, paY, pbX, pbY, lastB * ocsFlip);
+                        }
+                    }
+                    if (clipBox) {
+                        let pMinX = Infinity, pMinY = Infinity, pMaxX = -Infinity, pMaxY = -Infinity;
+                        for (let p = 0; p < flatPts.length; p += 2) {
+                            const px = flatPts[p], py = flatPts[p + 1];
+                            if (px < pMinX) pMinX = px;
+                            if (px > pMaxX) pMaxX = px;
+                            if (py < pMinY) pMinY = py;
+                            if (py > pMaxY) pMaxY = py;
+                        }
+                        if (pMaxX < clipBox[0] || pMinX > clipBox[2] || pMaxY < clipBox[1] || pMinY > clipBox[3]) {
+                            continue;
+                        }
+                        if (pMinX >= clipBox[0] && pMaxX <= clipBox[2] && pMinY >= clipBox[1] && pMaxY <= clipBox[3]) {
+                            outEntities.push([1, layerIdx, cOverride, ent.closed, flatPts]);
+                        } else {
+                            const nV = flatPts.length >>> 1;
+                            const segCount = ent.closed ? nV : (nV - 1);
+                            for (let s = 0; s < segCount && outEntities.length < MAX_OUTPUT_ENTITIES; s++) {
+                                const nx = (s + 1) % nV;
+                                const cl = clipLineSegmentToBox(
+                                    flatPts[s * 2], flatPts[s * 2 + 1],
+                                    flatPts[nx * 2], flatPts[nx * 2 + 1],
+                                    clipBox
+                                );
+                                if (cl) {
+                                    outEntities.push([0, layerIdx, cOverride, r2(cl[0]), r2(cl[1]), r2(cl[2]), r2(cl[3])]);
+                                }
+                            }
+                        }
+                    } else {
+                        outEntities.push([1, layerIdx, cOverride, ent.closed, flatPts]);
+                    }
+                } else if (t === 2) { // CIRCLE
+                    const lx = ent.cx * ent.ocsFlip;
+                    const ly = ent.cy;
+                    const cx = mat[0] * lx + mat[2] * ly + mat[4];
+                    const cy = mat[1] * lx + mat[3] * ly + mat[5];
+                    const r = ent.r * matScale(mat);
+                    if (clipBox && (cx + r < clipBox[0] || cx - r > clipBox[2] || cy + r < clipBox[1] || cy - r > clipBox[3])) {
+                        continue;
+                    }
+                    outEntities.push([2, layerIdx, cOverride, r2(cx), r2(cy), r2(r)]);
+                } else if (t === 3) { // ARC
+                    const ocsFlip = ent.ocsFlip;
+                    const det = mat[0] * mat[3] - mat[1] * mat[2];
+                    if (ocsFlip < 0 || det < 0) {
+                        let sweep = ent.endAngle - ent.startAngle;
+                        if (sweep <= 0) sweep += Math.PI * 2;
+                        const steps = Math.max(8, Math.min(24, Math.ceil(sweep / (Math.PI / 12))));
+                        const pts = [];
+                        for (let s = 0; s <= steps; s++) {
+                            const a = ent.startAngle + (sweep * s) / steps;
+                            const lx = (ent.cx + ent.r * Math.cos(a)) * ocsFlip;
+                            const ly = ent.cy + ent.r * Math.sin(a);
+                            pts.push(
+                                r2(mat[0] * lx + mat[2] * ly + mat[4]),
+                                r2(mat[1] * lx + mat[3] * ly + mat[5])
+                            );
+                        }
+                        if (clipBox) {
+                            const cx0 = pts[0], cy0 = pts[1];
+                            if (cx0 < clipBox[0] || cx0 > clipBox[2] || cy0 < clipBox[1] || cy0 > clipBox[3]) continue;
+                        }
+                        outEntities.push([1, layerIdx, cOverride, 0, pts]);
+                    } else {
+                        const cx = mat[0] * ent.cx + mat[2] * ent.cy + mat[4];
+                        const cy = mat[1] * ent.cx + mat[3] * ent.cy + mat[5];
+                        const r = ent.r * matScale(mat);
+                        if (clipBox && (cx + r < clipBox[0] || cx - r > clipBox[2] || cy + r < clipBox[1] || cy - r > clipBox[3])) {
+                            continue;
+                        }
+                        const rotOffset = matRotDeg(mat);
+                        const sDeg = (radToDeg(ent.startAngle) + rotOffset + 360) % 360;
+                        const eDeg = (radToDeg(ent.endAngle) + rotOffset + 360) % 360;
+                        outEntities.push([3, layerIdx, cOverride, r2(cx), r2(cy), r2(r), r2(sDeg), r2(eDeg)]);
+                    }
+                } else if (t === 4) { // TEXT / MTEXT / ATTRIB
+                    const lx = ent.anchorX * ent.ocsFlip;
+                    const ly = ent.anchorY;
+                    const wx = mat[0] * lx + mat[2] * ly + mat[4];
+                    const wy = mat[1] * lx + mat[3] * ly + mat[5];
+                    if (clipBox && (wx < clipBox[0] || wx > clipBox[2] || wy < clipBox[1] || wy > clipBox[3])) {
+                        continue;
+                    }
+                    const h = Math.max(0.001, ent.textHeight * matScale(mat));
+                    const rotDeg = ent.rotDeg + matRotDeg(mat);
+                    outEntities.push([
+                        4, layerIdx, cOverride,
+                        r2(wx), r2(wy), r2(h), r2(rotDeg), ent.rawStr,
+                        ent.hAlignOut, ent.vAlignOut, r2(ent.widthFactor)
+                    ]);
+                } else if (t === 5) { // SOLID / TRACE / 3DFACE
+                    const p1 = applyPt(mat, ent.x1, ent.y1);
+                    if (clipBox && (p1[0] < clipBox[0] || p1[0] > clipBox[2] || p1[1] < clipBox[1] || p1[1] > clipBox[3])) {
+                        continue;
+                    }
+                    const p2 = applyPt(mat, ent.x2, ent.y2);
+                    const p3 = applyPt(mat, ent.x3, ent.y3);
+                    const p4 = applyPt(mat, ent.x4, ent.y4);
+                    outEntities.push([1, layerIdx, cOverride, 1, [
+                        r2(p1[0]), r2(p1[1]),
+                        r2(p2[0]), r2(p2[1]),
+                        r2(p3[0]), r2(p3[1]),
+                        r2(p4[0]), r2(p4[1])
+                    ], 110]);
+                } else if (t === 6) { // DIMENSION
+                    if (ent.blkEntry) {
+                        const dimEnts = getParsedBlockEntities(ent.blkEntry);
+                        if (dimEnts.length > 0) {
+                            emitParsedList(dimEnts, mat, layerIdx, cOverride, depth + 1, clipBox);
+                        }
+                    }
+                } else if (t === 7) { // INSERT
+                    const blk = ent.blkEntry;
+                    if (blk && !blk.name.toUpperCase().startsWith("*PAPER_SPACE")) {
+                        const blkEnts = getParsedBlockEntities(blk);
+                        if (blkEnts.length > 0) {
+                            const ocsFlip = ent.ocsFlip;
+                            const sx = (ent.xScale != null && ent.xScale !== 0 ? ent.xScale : 1) * ocsFlip;
+                            const sy = (ent.yScale != null && ent.yScale !== 0 ? ent.yScale : 1);
+                            const rot = (ent.rotation || 0) * ocsFlip;
+                            const cosA = Math.cos(rot);
+                            const sinA = Math.sin(rot);
+                            const bx = blk.baseX;
+                            const by = blk.baseY;
+                            const a = sx * cosA;
+                            const b = sx * sinA;
+                            const c = -sy * sinA;
+                            const d = sy * cosA;
+                            const insX = ent.insX * ocsFlip;
+                            const insY = ent.insY;
+                            const tx = insX - (a * bx + c * by);
+                            const ty = insY - (b * bx + d * by);
+                            const childMat = multiplyMat(mat, [a, b, c, d, tx, ty]);
+                            const childClipBox = ent.clipVerts
+                                ? computeWorldClipBox(ent.clipVerts, childMat, clipBox)
+                                : clipBox;
+                            emitParsedList(blkEnts, childMat, layerIdx, cOverride, depth + 1, childClipBox);
+                        } else if (blk.isXref && !blk.name.startsWith("*") && blk.name !== "0") {
+                            const ocsFlip = ent.ocsFlip;
+                            const sx = (ent.xScale != null && ent.xScale !== 0 ? ent.xScale : 1) * ocsFlip;
+                            const sy = (ent.yScale != null && ent.yScale !== 0 ? ent.yScale : 1);
+                            const rotDeg = radToDeg((ent.rotation || 0) * ocsFlip) + matRotDeg(mat);
+                            const [wx, wy] = applyPt(mat, ent.insX * ocsFlip, ent.insY);
+                            const mScale = matScale(mat);
+                            let xrefEntry = xrefMap.get(blk.name);
+                            if (!xrefEntry) {
+                                xrefEntry = { blockName: blk.name, xrefPath: blk.xrefPath, inserts: [] };
+                                xrefMap.set(blk.name, xrefEntry);
+                            }
+                            xrefEntry.inserts.push([
+                                r2(wx), r2(wy), r2(sx * mScale), r2(sy * mScale), r2(rotDeg), layersOut[layerIdx][0]
+                            ]);
+                        }
+                    }
+                    if (ent.attribs) {
+                        emitParsedList(ent.attribs, mat, layerIdx, cOverride, depth + 1, clipBox);
+                    }
+                } else if (t === 8) { // HATCH
+                    let loops = buildHatchWorldLoops(ent.rawPaths, ent.ocsFlip || 1, mat);
+                    if (clipBox && loops.length > 0) {
+                        loops = loops.filter(function(lp) {
+                            let lMinX = Infinity, lMinY = Infinity, lMaxX = -Infinity, lMaxY = -Infinity;
+                            for (let k = 0; k < lp.length; k += 2) {
+                                const px = lp[k], py = lp[k + 1];
+                                if (px < lMinX) lMinX = px;
+                                if (px > lMaxX) lMaxX = px;
+                                if (py < lMinY) lMinY = py;
+                                if (py > lMaxY) lMaxY = py;
+                            }
+                            return !(lMaxX < clipBox[0] || lMinX > clipBox[2] || lMaxY < clipBox[1] || lMinY > clipBox[3]);
+                        });
+                    }
+                    emitHatchLoopsAndPattern(
+                        outEntities,
+                        MAX_OUTPUT_ENTITIES,
+                        loops,
+                        ent.isSolid,
+                        ent.patternName,
+                        ent.patternAngle,
+                        ent.deflines,
+                        ent.ocsFlip || 1,
+                        mat,
+                        layerIdx,
+                        cOverride
+                    );
+                }
+            }
+        }
+
+        if (modelSpaceEntry) {
+            const rootEnts = getParsedBlockEntities(modelSpaceEntry);
+            emitParsedList(rootEnts, [1, 0, 0, 1, 0, 0], 0, 0, 0, null);
+        }
+
+        const xrefsOut = [];
+        for (const xr of xrefMap.values()) {
+            if (xr.inserts.length === 0) {
+                xr.inserts.push([0, 0, 1, 1, 0, "0"]);
+            }
+            xrefsOut.push([xr.blockName, xr.xrefPath || "", xr.inserts]);
+        }
+
+        const versionStr = verInfo && verInfo.hdr
+            ? (verInfo.description + " [" + verInfo.hdr + "]")
+            : "AutoCAD DWG";
+
+        const outPayload = {
+            version: versionStr,
+            insUnits: insUnits,
+            layers: layersOut,
+            entities: outEntities,
+            xrefs: xrefsOut
+        };
+        if (initialView && initialView.length >= 3) {
+            outPayload.initialView = [initialView[0], initialView[1], initialView[2], initialView[3] || 0];
+        }
+        return outPayload;
+    }
+
+    function flattenDatabase(db, verInfo) {
+        const layerMap = new Map();
+        const layersOut = [];
+        let initialView = null;
+
+        function getLayerIdx(name) {
+            const cleanName = (name && String(name).trim()) ? String(name).trim() : "0";
+            if (layerMap.has(cleanName)) return layerMap.get(cleanName);
+            const idx = layersOut.length;
+            layerMap.set(cleanName, idx);
+            layersOut.push([cleanName, 7, 0, 1]); // [name, colorIndex, rgbColor, visible]
+            return idx;
+        }
+
+        getLayerIdx("0");
+
+        if (db.tables && db.tables.LAYER && Array.isArray(db.tables.LAYER.entries)) {
+            for (const l of db.tables.LAYER.entries) {
+                if (!l || !l.name) continue;
+                const idx = getLayerIdx(l.name);
+                const isFrozen = Boolean(l.frozen) || (((l.standardFlag || l.flag || 0) & 1) !== 0);
+                const isOff = Boolean(l.off) || (l.colorIndex != null && l.colorIndex < 0);
+                const visible = (!isFrozen && !isOff) ? 1 : 0;
+                const cIdx = l.colorIndex != null ? (Math.abs(l.colorIndex) || 7) : 7;
+                const rgb = (l.color != null && l.color > 0 && l.color !== 0xffffff) ? l.color : 0;
+                layersOut[idx] = [l.name, cIdx, rgb, visible];
+            }
+        }
+
+        if (db.tables && db.tables.VPORT && Array.isArray(db.tables.VPORT.entries)) {
+            for (const vp of db.tables.VPORT.entries) {
+                if (!vp) continue;
+                const vName = String(vp.name || "").trim().toUpperCase();
+                const vh = Number(vp.viewHeight) || 0;
+                if ((vName === "*ACTIVE" || !initialView) && vh > 1e-4 && vh < 1e11 && vp.center) {
+                    const cxDcs = Number(vp.center.x) || 0;
+                    const cyDcs = Number(vp.center.y) || 0;
+                    const tx = vp.viewTarget ? (Number(vp.viewTarget.x) || 0) : 0;
+                    const ty = vp.viewTarget ? (Number(vp.viewTarget.y) || 0) : 0;
+                    const twist = Number(vp.viewTwistAngle) || 0;
+                    const cosT = Math.cos(twist);
+                    const sinT = Math.sin(twist);
+                    const wcsX = tx + cxDcs * cosT + cyDcs * sinT;
+                    const wcsY = ty - cxDcs * sinT + cyDcs * cosT;
+                    const aspect = Number(vp.aspectRatio) || 0;
+                    if (Number.isFinite(wcsX) && Number.isFinite(wcsY)) {
+                        initialView = [r2(wcsX), r2(wcsY), r2(vh), r2(aspect > 0.05 && aspect < 20.0 ? aspect : 0)];
+                        if (vName === "*ACTIVE") break;
+                    }
+                }
+            }
+        }
+        if (!initialView && db.header) {
+            const hSize = Number(db.header.VIEWSIZE) || 0;
+            const hCtr = db.header.VIEWCTR;
+            if (hSize > 1e-4 && hSize < 1e11 && hCtr && Number.isFinite(hCtr.x) && Number.isFinite(hCtr.y)) {
+                initialView = [r2(hCtr.x), r2(hCtr.y), r2(hSize), 0];
+            }
+        }
+
+        // Index BLOCK_RECORD by name and detect XREF blocks
+        const blockMap = new Map();
+        const xrefMap = new Map();
+        let modelSpaceEntities = null;
+        if (db.tables && db.tables.BLOCK_RECORD && Array.isArray(db.tables.BLOCK_RECORD.entries)) {
+            for (const b of db.tables.BLOCK_RECORD.entries) {
+                if (!b || !b.name) continue;
+                blockMap.set(b.name, b);
+                blockMap.set(b.name.toUpperCase(), b);
+                const upper = b.name.toUpperCase();
+                if (upper === "*MODEL_SPACE" && Array.isArray(b.entities) && b.entities.length > 0) {
+                    modelSpaceEntities = b.entities;
+                }
+                const isAnon = String(b.name).startsWith("*");
+                const hasEnts = Array.isArray(b.entities) && b.entities.length > 0;
+                const rawXp = (b.xrefPath && b.xrefPath !== "Acad:XRef") ? String(b.xrefPath).trim() : "";
+                const isXrefFlag = ((b.flags || 0) & 4) !== 0 || ((b.flags || 0) & 8) !== 0 || rawXp.toLowerCase().endsWith(".dwg") || rawXp.toLowerCase().endsWith(".dxf");
+                if (!isAnon && !hasEnts && isXrefFlag) {
+                    xrefMap.set(b.name, {
+                        blockName: String(b.name),
+                        xrefPath: rawXp,
+                        inserts: []
+                    });
+                }
+            }
+        }
+
+        const rootEntities = (modelSpaceEntities && modelSpaceEntities.length > 0)
+            ? modelSpaceEntities
+            : (db.entities || []);
+
+        const outEntities = [];
+        const MAX_OUTPUT_ENTITIES = 120000;
+
+        function multiplyMat(m1, m2) {
+            return [
+                m1[0] * m2[0] + m1[2] * m2[1],
+                m1[1] * m2[0] + m1[3] * m2[1],
+                m1[0] * m2[2] + m1[2] * m2[3],
+                m1[1] * m2[2] + m1[3] * m2[3],
+                m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+                m1[1] * m2[4] + m1[3] * m2[5] + m1[5]
+            ];
+        }
+
+        function applyPt(m, x, y) {
+            return [
+                m[0] * x + m[2] * y + m[4],
+                m[1] * x + m[3] * y + m[5]
+            ];
+        }
+
+        function matScale(m) {
+            return Math.hypot(m[0], m[1]);
+        }
+
+        function matRotDeg(m) {
+            return Math.atan2(m[1], m[0]) * 180.0 / Math.PI;
+        }
+
+        function resolveColorOverride(ent, inheritedColor) {
+            if (ent.color != null && ent.color > 0) {
+                return (0xFF000000 | (ent.color & 0xFFFFFF)) >>> 0;
+            }
+            if (ent.colorIndex != null && ent.colorIndex > 0 && ent.colorIndex < 256) {
+                return ent.colorIndex;
+            }
+            return inheritedColor || 0;
+        }
+
+        function processEntityList(entities, mat, inheritedLayer, inheritedColor, depth) {
+            if (!Array.isArray(entities) || depth > 5 || outEntities.length >= MAX_OUTPUT_ENTITIES) return;
+            const inheritedIdx = inheritedLayer ? getLayerIdx(inheritedLayer) : 0;
+            const parentLayerHidden = (inheritedIdx > 0 && layersOut[inheritedIdx] && layersOut[inheritedIdx][3] === 0);
+
+            for (let i = 0; i < entities.length; i++) {
+                if (outEntities.length >= MAX_OUTPUT_ENTITIES) break;
+                const ent = entities[i];
+                if (!ent || ent.isVisible === false) continue;
+
+                const rawLayer = parentLayerHidden
+                    ? inheritedLayer
+                    : ((!ent.layer || ent.layer === "0") && inheritedLayer ? inheritedLayer : (ent.layer || "0"));
+                const layerIdx = getLayerIdx(rawLayer);
+                const cOverride = resolveColorOverride(ent, inheritedColor);
+                const t = ent.type;
+
+                if (t === "LINE") {
+                    if (ent.startPoint && ent.endPoint) {
+                        const [x1, y1] = applyPt(mat, ent.startPoint.x, ent.startPoint.y);
+                        const [x2, y2] = applyPt(mat, ent.endPoint.x, ent.endPoint.y);
+                        outEntities.push([0, layerIdx, cOverride, r2(x1), r2(y1), r2(x2), r2(y2)]);
+                    }
+                } else if (t === "LWPOLYLINE" || t === "POLYLINE2D" || t === "POLYLINE3D") {
+                    const verts = ent.vertices;
+                    if (Array.isArray(verts) && verts.length >= 2) {
+                        const closed = ((ent.flag || 0) & 1) !== 0 ? 1 : 0;
+                        const ocsFlip = (ent.extrusionDirection && ent.extrusionDirection.z < 0) ? -1 : 1;
+                        const flatPts = [];
+                        const v0 = applyPt(mat, verts[0].x * ocsFlip, verts[0].y);
+                        flatPts.push(r2(v0[0]), r2(v0[1]));
+
+                        for (let k = 0; k < verts.length - 1; k++) {
+                            const pa = applyPt(mat, verts[k].x * ocsFlip, verts[k].y);
+                            const pb = applyPt(mat, verts[k + 1].x * ocsFlip, verts[k + 1].y);
+                            const b = (verts[k].bulge || 0) * ocsFlip;
+                            appendBulgeSegment(flatPts, pa[0], pa[1], pb[0], pb[1], b);
+                        }
+                        if (closed && verts.length > 2) {
+                            const plast = verts[verts.length - 1];
+                            if (plast.bulge && Math.abs(plast.bulge) >= 0.01) {
+                                const pa = applyPt(mat, plast.x * ocsFlip, plast.y);
+                                const pb = applyPt(mat, verts[0].x * ocsFlip, verts[0].y);
+                                appendBulgeSegment(flatPts, pa[0], pa[1], pb[0], pb[1], plast.bulge * ocsFlip);
+                            }
+                        }
+                        outEntities.push([1, layerIdx, cOverride, closed, flatPts]);
+                    }
+                } else if (t === "CIRCLE") {
+                    if (ent.center && ent.radius > 0) {
+                        const ocsFlip = (ent.extrusionDirection && ent.extrusionDirection.z < 0) ? -1 : 1;
+                        const [cx, cy] = applyPt(mat, ent.center.x * ocsFlip, ent.center.y);
+                        const r = ent.radius * matScale(mat);
+                        outEntities.push([2, layerIdx, cOverride, r2(cx), r2(cy), r2(r)]);
+                    }
+                } else if (t === "ARC") {
+                    if (ent.center && ent.radius > 0) {
+                        const ocsFlip = (ent.extrusionDirection && ent.extrusionDirection.z < 0) ? -1 : 1;
+                        const det = mat[0] * mat[3] - mat[1] * mat[2];
+                        if (ocsFlip < 0 || det < 0) {
+                            const startA = Number(ent.startAngle) || 0;
+                            const endA = Number(ent.endAngle) || 0;
+                            let sweep = endA - startA;
+                            if (sweep <= 0) sweep += Math.PI * 2;
+                            const steps = Math.max(8, Math.min(24, Math.ceil(sweep / (Math.PI / 12))));
+                            const pts = [];
+                            for (let s = 0; s <= steps; s++) {
+                                const a = startA + (sweep * s) / steps;
+                                const lx = (ent.center.x + ent.radius * Math.cos(a)) * ocsFlip;
+                                const ly = ent.center.y + ent.radius * Math.sin(a);
+                                const [wx, wy] = applyPt(mat, lx, ly);
+                                pts.push(r2(wx), r2(wy));
+                            }
+                            outEntities.push([1, layerIdx, cOverride, 0, pts]);
+                        } else {
+                            const [cx, cy] = applyPt(mat, ent.center.x, ent.center.y);
+                            const r = ent.radius * matScale(mat);
+                            const rotOffset = matRotDeg(mat);
+                            const sDeg = (radToDeg(ent.startAngle) + rotOffset + 360) % 360;
+                            const eDeg = (radToDeg(ent.endAngle) + rotOffset + 360) % 360;
+                            outEntities.push([3, layerIdx, cOverride, r2(cx), r2(cy), r2(r), r2(sDeg), r2(eDeg)]);
+                        }
+                    }
+                } else if (t === "ELLIPSE") {
+                    if (ent.center && ent.majorAxisEndPoint) {
+                        const cx = ent.center.x;
+                        const cy = ent.center.y;
+                        const mx = ent.majorAxisEndPoint.x;
+                        const my = ent.majorAxisEndPoint.y;
+                        const ratio = ent.axisRatio || 0.5;
+                        const majorR = Math.hypot(mx, my);
+                        const minorR = majorR * ratio;
+                        const rot = Math.atan2(my, mx);
+                        const startA = ent.startAngle || 0;
+                        let endA = ent.endAngle != null ? ent.endAngle : Math.PI * 2;
+                        if (endA <= startA) endA += Math.PI * 2;
+                        const steps = 28;
+                        const pts = [];
+                        for (let s = 0; s <= steps; s++) {
+                            const u = startA + ((endA - startA) * s) / steps;
+                            const ex = majorR * Math.cos(u);
+                            const ey = minorR * Math.sin(u);
+                            const lx = cx + ex * Math.cos(rot) - ey * sin(rot);
+                            const ly = cy + ex * Math.sin(rot) + ey * Math.cos(rot);
+                            const [wx, wy] = applyPt(mat, lx, ly);
+                            pts.push(r2(wx), r2(wy));
+                        }
+                        outEntities.push([1, layerIdx, cOverride, 0, pts]);
+                    }
+                } else if (t === "SPLINE") {
+                    const hasFit = Array.isArray(ent.fitPoints) && ent.fitPoints.length >= 2;
+                    let srcPts = hasFit ? ent.fitPoints : ent.controlPoints;
+                    const closed = ((ent.flag || 0) & 1) ? 1 : 0;
+                    if (!hasFit && Array.isArray(srcPts) && srcPts.length >= 3) {
+                        srcPts = smoothSplinePoints(srcPts, closed === 1);
+                    }
+                    if (Array.isArray(srcPts) && srcPts.length >= 2) {
+                        const pts = [];
+                        for (const p of srcPts) {
+                            const [wx, wy] = applyPt(mat, p.x, p.y);
+                            pts.push(r2(wx), r2(wy));
+                        }
+                        outEntities.push([1, layerIdx, cOverride, closed, pts]);
+                    }
+                } else if (t === "SOLID" || t === "TRACE" || t === "3DFACE") {
+                    const c1 = ent.corner1;
+                    const c2 = ent.corner2;
+                    const c3 = ent.corner3;
+                    const c4 = ent.corner4 || c3;
+                    if (c1 && c2 && c3) {
+                        const p1 = applyPt(mat, c1.x, c1.y);
+                        const p2 = applyPt(mat, c2.x, c2.y);
+                        const p3 = (t === "3DFACE") ? applyPt(mat, c3.x, c3.y) : applyPt(mat, c4.x, c4.y);
+                        const p4 = (t === "3DFACE") ? applyPt(mat, c4.x, c4.y) : applyPt(mat, c3.x, c3.y);
+                        outEntities.push([1, layerIdx, cOverride, 1, [
+                            r2(p1[0]), r2(p1[1]),
+                            r2(p2[0]), r2(p2[1]),
+                            r2(p3[0]), r2(p3[1]),
+                            r2(p4[0]), r2(p4[1])
+                        ], (t === "3DFACE") ? 0 : 110]);
+                    }
+                } else if (t === "LEADER") {
+                    if (Array.isArray(ent.vertices) && ent.vertices.length >= 2) {
+                        const pts = [];
+                        for (const v of ent.vertices) {
+                            const [wx, wy] = applyPt(mat, v.x, v.y);
+                            pts.push(r2(wx), r2(wy));
+                        }
+                        outEntities.push([1, layerIdx, cOverride, 0, pts]);
+                    }
+                } else if (t === "MLINE") {
+                    if (Array.isArray(ent.vertices) && ent.vertices.length >= 2) {
+                        const pts = [];
+                        for (const v of ent.vertices) {
+                            const pt = v.vertex || v;
+                            if (pt && pt.x != null && pt.y != null) {
+                                const [wx, wy] = applyPt(mat, pt.x, pt.y);
+                                pts.push(r2(wx), r2(wy));
+                            }
+                        }
+                        if (pts.length >= 4) {
+                            outEntities.push([1, layerIdx, cOverride, ((ent.flags || 0) & 2) ? 1 : 0, pts]);
+                        }
+                    }
+                } else if (t === "HATCH") {
+                    const ocsFlip = (ent.extrusionDirection && ent.extrusionDirection.z < 0) ? -1 : 1;
+                    const loops = buildHatchWorldLoops(ent.boundaryPaths, ocsFlip, mat);
+                    const isSolid = (ent.solidFill === 1) || (ent.gradientFlag > 0) || (String(ent.patternName || "").trim().toUpperCase() === "SOLID");
+                    emitHatchLoopsAndPattern(
+                        outEntities,
+                        MAX_OUTPUT_ENTITIES,
+                        loops,
+                        isSolid,
+                        ent.patternName,
+                        ent.patternAngle,
+                        ent.definitionLines,
+                        ocsFlip,
+                        mat,
+                        layerIdx,
+                        cOverride
+                    );
+                } else if (t === "TEXT" || t === "MTEXT" || t === "ATTRIB") {
+                    if (t === "ATTRIB" && ((ent.flags || 0) & 1) !== 0) continue;
+
+                    const tb = (t === "ATTRIB" && ent.text && typeof ent.text === "object") ? ent.text : ent;
+                    const rawStr = cleanCadText(tb.text);
+                    if (!rawStr) continue;
+
+                    let anchorX = null;
+                    let anchorY = null;
+                    let hAlignOut = 0;
+                    let vAlignOut = 0;
+                    let widthFactor = 1.0;
+
+                    if (t === "MTEXT") {
+                        const pt = tb.insertionPoint || tb.startPoint || ent.insertionPoint;
+                        if (pt) {
+                            anchorX = pt.x;
+                            anchorY = pt.y;
+                        }
+                        const att = Number(tb.attachmentPoint) || 1;
+                        if (att === 2 || att === 5 || att === 8) hAlignOut = 1;
+                        else if (att === 3 || att === 6 || att === 9) hAlignOut = 2;
+                        else hAlignOut = 0;
+
+                        if (att >= 1 && att <= 3) vAlignOut = 3;
+                        else if (att >= 4 && att <= 6) vAlignOut = 2;
+                        else vAlignOut = 1;
+                    } else {
+                        const halign = Number(tb.halign) || 0;
+                        const valign = Number(tb.valign) || 0;
+                        const sp = tb.startPoint || tb.insertionPoint || ent.insertionPoint;
+                        const ep = tb.endPoint || ent.alignmentPoint;
+                        const hasEp = ep && (Math.abs(ep.x) > 1e-6 || Math.abs(ep.y) > 1e-6);
+
+                        if ((halign === 3 || halign === 5) && sp && hasEp) {
+                            anchorX = (sp.x + ep.x) * 0.5;
+                            anchorY = (sp.y + ep.y) * 0.5;
+                            hAlignOut = 1;
+                            vAlignOut = 0;
+                        } else if ((halign !== 0 || valign !== 0) && hasEp) {
+                            anchorX = ep.x;
+                            anchorY = ep.y;
+                            hAlignOut = (halign === 1 || halign === 4) ? 1 : (halign === 2 ? 2 : 0);
+                            vAlignOut = (halign === 4 || valign === 2) ? 2 : (valign === 3 ? 3 : (valign === 1 ? 1 : 0));
+                        } else if (sp) {
+                            anchorX = sp.x;
+                            anchorY = sp.y;
+                            hAlignOut = 0;
+                            vAlignOut = 0;
+                        }
+                        if (tb.xScale && tb.xScale > 0.1 && tb.xScale < 5.0) {
+                            widthFactor = Number(tb.xScale);
+                        }
+                    }
+
+                    if (anchorX != null && anchorY != null) {
+                        const ocsFlip = (tb.extrusionDirection && tb.extrusionDirection.z < 0) ? -1 : 1;
+                        const [wx, wy] = applyPt(mat, anchorX * ocsFlip, anchorY);
+                        const h = Math.max(0.001, (tb.textHeight || 1.0) * matScale(mat));
+                        let rotDeg = radToDeg(tb.rotation || 0) * ocsFlip + matRotDeg(mat);
+                        if (t === "MTEXT" && tb.direction && (tb.direction.x || tb.direction.y)) {
+                            rotDeg = Math.atan2(tb.direction.y, tb.direction.x * ocsFlip) * 180.0 / Math.PI + matRotDeg(mat);
+                        }
+                        outEntities.push([
+                            4, layerIdx, cOverride,
+                            r2(wx), r2(wy), r2(h), r2(rotDeg), rawStr,
+                            hAlignOut, vAlignOut, r2(widthFactor)
+                        ]);
+                    }
+                } else if (t === "DIMENSION") {
+                    const bName = ent.name;
+                    const dimBlock = bName ? (blockMap.get(bName) || blockMap.get(String(bName).toUpperCase())) : null;
+                    if (dimBlock && Array.isArray(dimBlock.entities) && dimBlock.entities.length > 0) {
+                        processEntityList(dimBlock.entities, mat, rawLayer, cOverride, depth + 1);
+                    } else if (ent.subDefinitionPoint1 && ent.subDefinitionPoint2) {
+                        const [x1, y1] = applyPt(mat, ent.subDefinitionPoint1.x, ent.subDefinitionPoint1.y);
+                        const [x2, y2] = applyPt(mat, ent.subDefinitionPoint2.x, ent.subDefinitionPoint2.y);
+                        outEntities.push([0, layerIdx, cOverride, r2(x1), r2(y1), r2(x2), r2(y2)]);
+                        if (ent.textPoint && ent.measurement != null) {
+                            const [tx, ty] = applyPt(mat, ent.textPoint.x, ent.textPoint.y);
+                            const label = cleanCadText(ent.text) || Number(ent.measurement).toFixed(2);
+                            outEntities.push([4, layerIdx, cOverride, r2(tx), r2(ty), r2(0.35 * matScale(mat)), 0, label, 1, 2, 1.0]);
+                        }
+                    }
+                } else if (t === "INSERT") {
+                    const bName = ent.name;
+                    const blk = bName ? (blockMap.get(bName) || blockMap.get(String(bName).toUpperCase())) : null;
+                    if (blk && !String(blk.name || "").toUpperCase().startsWith("*PAPER_SPACE") && Array.isArray(blk.entities) && blk.entities.length > 0 && ent.insertionPoint) {
+                        const ocsFlip = (ent.extrusionDirection && ent.extrusionDirection.z < 0) ? -1 : 1;
+                        const sx = (ent.xScale != null && ent.xScale !== 0 ? ent.xScale : 1) * ocsFlip;
+                        const sy = (ent.yScale != null && ent.yScale !== 0 ? ent.yScale : 1);
+                        const rot = (Number(ent.rotation) || 0) * ocsFlip;
+                        const cosA = Math.cos(rot);
+                        const sinA = Math.sin(rot);
+                        const bx = (blk.basePoint && blk.basePoint.x) || 0;
+                        const by = (blk.basePoint && blk.basePoint.y) || 0;
+
+                        const a = sx * cosA;
+                        const b = sx * sinA;
+                        const c = -sy * sinA;
+                        const d = sy * cosA;
+                        const insX = ent.insertionPoint.x * ocsFlip;
+                        const insY = ent.insertionPoint.y;
+                        const tx = insX - (a * bx + c * by);
+                        const ty = insY - (b * bx + d * by);
+
+                        const childMat = multiplyMat(mat, [a, b, c, d, tx, ty]);
+                        processEntityList(blk.entities, childMat, rawLayer, cOverride, depth + 1);
+                    } else if (bName && !String(bName).startsWith("*") && bName !== "0" && ent.insertionPoint) {
+                        const rawXp = (blk && blk.xrefPath && blk.xrefPath !== "Acad:XRef") ? String(blk.xrefPath).trim() : "";
+                        const isXrefFlag = blk && (((blk.flags || 0) & 4) !== 0 || ((blk.flags || 0) & 8) !== 0 || rawXp.toLowerCase().endsWith(".dwg") || rawXp.toLowerCase().endsWith(".dxf"));
+                        if (isXrefFlag || xrefMap.has(bName)) {
+                            const ocsFlip = (ent.extrusionDirection && ent.extrusionDirection.z < 0) ? -1 : 1;
+                            const sx = (ent.xScale != null && ent.xScale !== 0 ? ent.xScale : 1) * ocsFlip;
+                            const sy = (ent.yScale != null && ent.yScale !== 0 ? ent.yScale : 1);
+                            const rotDeg = radToDeg((Number(ent.rotation) || 0) * ocsFlip) + matRotDeg(mat);
+                            const [wx, wy] = applyPt(mat, ent.insertionPoint.x * ocsFlip, ent.insertionPoint.y);
+                            const mScale = matScale(mat);
+                            let xrefEntry = xrefMap.get(bName);
+                            if (!xrefEntry) {
+                                xrefEntry = {
+                                    blockName: String(bName),
+                                    xrefPath: rawXp,
+                                    inserts: []
+                                };
+                                xrefMap.set(bName, xrefEntry);
+                            } else if (!xrefEntry.xrefPath && rawXp) {
+                                xrefEntry.xrefPath = rawXp;
+                            }
+                            xrefEntry.inserts.push([
+                                r2(wx),
+                                r2(wy),
+                                r2(sx * mScale),
+                                r2(sy * mScale),
+                                r2(rotDeg),
+                                rawLayer
+                            ]);
+                        }
+                    }
+                    if (Array.isArray(ent.attribs) && ent.attribs.length > 0) {
+                        processEntityList(ent.attribs, mat, rawLayer, cOverride, depth + 1);
+                    }
+                }
+            }
+        }
+
+        const identityMat = [1, 0, 0, 1, 0, 0];
+        processEntityList(rootEntities, identityMat, "0", 0, 0);
+
+        const xrefsOut = [];
+        for (const xr of xrefMap.values()) {
+            if (xr.inserts.length === 0) {
+                xr.inserts.push([0, 0, 1, 1, 0, "0"]);
+            }
+            xrefsOut.push([xr.blockName, xr.xrefPath || "", xr.inserts]);
+        }
+
+        const insUnits = (db.header && db.header.INSUNITS != null) ? db.header.INSUNITS : 0;
+        const versionStr = verInfo && verInfo.hdr
+            ? (verInfo.description + " [" + verInfo.hdr + "]")
+            : "AutoCAD DWG";
+
+        const outPayload = {
+            version: versionStr,
+            insUnits: insUnits,
+            layers: layersOut,
+            entities: outEntities,
+            xrefs: xrefsOut
+        };
+        if (initialView && initialView.length >= 3) {
+            outPayload.initialView = [initialView[0], initialView[1], initialView[2], initialView[3] || 0];
+        }
+        return outPayload;
+    }
+})();
+</script>
+</body>
+</html>

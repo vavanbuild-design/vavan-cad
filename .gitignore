@@ -1,0 +1,12 @@
+.gradle/
+.gradle-user/
+**/build/
+local.properties
+.idea/
+*.iml
+
+# Release signing keys & secrets (NEVER commit to public/GPLv3 repos)
+keystore.properties
+*.jks
+*.keystore
+*.pepk

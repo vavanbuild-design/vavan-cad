@@ -1,0 +1,8 @@
+Vavan - 2D CAD (DWG/DXF) Görüntüleme ve Ölçüm Uygulaması
+Telif Hakkı (C) 2026 Vavan
+
+Bu yazılım GNU Genel Kamu Lisansı sürüm 3 (GNU GPLv3) kapsamında lisanslanmıştır.
+Uygulama içerisinde DWG dosyalarını çözümlemek için kullanılan GNU LibreDWG kütüphanesi de GPLv3 lisanslıdır.
+
+Tam lisans metnine aşağıdaki resmi bağlantıdan ulaşabilirsiniz:
+https://www.gnu.org/licenses/gpl-3.0.html

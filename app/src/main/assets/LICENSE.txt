@@ -1,0 +1,40 @@
+Vavan - 2D CAD (DWG/DXF) Görüntüleme ve Ölçüm Uygulaması
+Telif Hakkı (C) 2026 Vavan
+
+========================================================================
+1. GNU GENEL KAMU LİSANSI SÜRÜM 3 (GNU GPLv3) BİLDİRİMİ
+========================================================================
+Bu yazılım, Özgür Yazılım Vakfı (Free Software Foundation) tarafından yayımlanan
+GNU Genel Kamu Lisansı'nın 3. sürümü (GNU GPLv3) veya (tercihinize bağlı olarak)
+daha sonraki herhangi bir sürümü kapsamında lisanslanmıştır.
+
+Bu program faydalı olması ümidiyle dağıtılmaktadır, ancak HİÇBİR GARANTİSİ YOKTUR;
+hatta SATILABİLİRLİK veya BELİRLİ BİR AMACA UYGUNLUK zımni garantisi bile yoktur.
+
+Kullanılan Üçüncü Taraf Özgür Yazılım Bileşeni:
+- GNU LibreDWG (WebAssembly / libredwg-web): AutoCAD DWG dosyalarını cihaz içinde
+  çevrimdışı çözümlemek için kullanılmaktadır. Lisans: GNU GPLv3.
+
+Kaynak Koduna Erişim (GNU GPLv3 Madde 6):
+Bu uygulamayı edinen tüm kullanıcılar, uygulamanın ve gömülü GNU LibreDWG
+entegrasyonunun tam karşılık gelen kaynak kodunu (Corresponding Source) alma
+hakkına sahiptir. Kaynak kodunu aşağıdaki geliştirici e-posta adresi üzerinden
+yazılı talepte bulunarak veya geliştiricinin yayınladığı kaynak kodu deposu
+üzerinden ücretsiz olarak edinebilirsiniz:
+E-posta: vavanbuild@gmail.com
+
+Tam resmi lisans metni:
+https://www.gnu.org/licenses/gpl-3.0.html
+
+========================================================================
+2. ÇEVRİMDIŞI GİZLİLİK POLİTİKASI ÖZETİ (OFFLINE PRIVACY POLICY)
+========================================================================
+- İnternet Bağlantısı Yok: Vavan uygulamasında INTERNET izni bulunmamaktadır.
+  Uygulama %100 çevrimdışı (offline) çalışır.
+- Sıfır Veri Toplama: Hiçbir kişisel veri, cihaz kimliği, analitik verisi, konum
+  veya açtığınız CAD (.dwg / .dxf) çizimi sunuculara gönderilmez.
+- Yerel Dosya İşleme: Seçtiğiniz veya paylaştığınız tüm çizimler yalnızca Android
+  Sistem Dosya Seçicisi (Storage Access Framework) aracılığıyla kendi cihazınızın
+  belleğinde işlenir.
+- Reklam ve Takip Yok: Uygulama içinde reklam ağı, izleme SDK'sı veya abonelik
+  sistemi yer almaz.

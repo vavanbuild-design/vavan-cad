@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- CAD Blueprint Frame -->
+    <path
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="4"
+        android:fillColor="#1A00E5FF"
+        android:pathData="M28,30L80,30L80,78L28,78Z" />
+    <!-- Measurement Diagonal & Nodes -->
+    <path
+        android:strokeColor="#00E676"
+        android:strokeWidth="4.5"
+        android:pathData="M32,74L76,34" />
+    <path
+        android:fillColor="#FFD740"
+        android:pathData="M28,30m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+    <path
+        android:fillColor="#00E676"
+        android:pathData="M80,30m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+    <path
+        android:fillColor="#00E676"
+        android:pathData="M28,78m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+    <path
+        android:fillColor="#FFD740"
+        android:pathData="M80,78m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+</vector>

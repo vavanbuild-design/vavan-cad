@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="cad_bg_dark">#0B0F17</color>
+    <color name="cad_surface_dark">#141C28</color>
+    <color name="cad_surface_elevated">#1C2738</color>
+    <color name="cad_accent_cyan">#00E5FF</color>
+    <color name="cad_accent_green">#00E676</color>
+    <color name="cad_accent_amber">#FFAB00</color>
+    <color name="cad_text_primary">#ECEFF1</color>
+    <color name="cad_text_secondary">#90A4AE</color>
+    <color name="cad_border">#28374E</color>
+</resources>
